@@ -326,7 +326,28 @@ class SlackEventControllerTest {
                 .andExpect(jsonPath("$.ok").value(true));
 
         verify(scrumReportService).generateReport();
+        verify(scrumReportService, never()).generateFullReport();
         verify(issueCreateService, never()).createFromSlackText(any());
+    }
+
+    @Test
+    void scrumFullKeywords_dispatchToFullReport() throws Exception {
+        // v0.0.109: `scrum` 은 변경 리포트, 기존 전체 목록은 `scrum 전체`·`scrum all`·`스크럼 전체`(공백 여러 칸 허용)
+        when(scrumReportService.generateFullReport())
+                .thenReturn(CompletableFuture.completedFuture("전체"));
+
+        // 컨트롤러는 같은 ts 를 중복 이벤트로 버린다 — 메시지마다 다른 ts (freshTs 는 초 단위라 겹친다)
+        long sec = java.time.Instant.now().getEpochSecond();
+        List<String> texts = List.of("scrum 전체", "SCRUM all", "스크럼   전체");
+        for (int i = 0; i < texts.size(); i++) {
+            mockMvc.perform(post("/api/slack/event")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(appMentionEvent("<@U0BOT> " + texts.get(i), sec + ".00000" + (i + 1))))
+                    .andExpect(status().isOk());
+        }
+
+        verify(scrumReportService, org.mockito.Mockito.times(3)).generateFullReport();
+        verify(scrumReportService, never()).generateReport();
     }
 
     @Test

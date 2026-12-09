@@ -163,6 +163,13 @@ reminder:
   # 일일 리마인더에서 "진행 중" 으로 이 일수 이상 정체된 이슈를 ⚠️ 로 태그(진입 시각 기준).
   stale-days: ${REMINDER_STALE_DAYS:7}
 
+# `@지라 scrum` 변경 리포트 기간 (v0.0.109, KST). 직전 평일 window-start ~ 오늘 window-end 사이 Jira 변경 기록만 보여 준다.
+# 월요일엔 금요일 window-start 부터. 오늘 window-end 전에 부르면 지금까지. 형식 HH:mm, 틀리면 기동이 멈춘다.
+# STUDY: 따옴표 — YAML 1.1 은 따옴표 없는 11:00 을 60진수 정수(660)로 읽을 수 있다.
+scrum:
+  window-start: "${SCRUM_WINDOW_START:11:00}"
+  window-end: "${SCRUM_WINDOW_END:10:15}"
+
 # 평일 아침 "오늘의 부탁" 채널 메시지 (v0.0.78). 문구: classpath messages/daily-prompt.txt
 # (DAILY_PROMPT_MESSAGE_FILE 로 외부 파일 지정 시 재빌드 없이 교체 가능). enabled=false 로 비상 차단.
 daily-prompt:

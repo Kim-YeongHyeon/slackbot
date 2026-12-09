@@ -25,6 +25,8 @@ public class CacheConfig {
     public static final String ISSUE_LINK_TYPES_CACHE = "issueLinkTypes";
     // 우선순위 목록(Highest/High/…) — 사이트 설정이라 거의 안 변함.
     public static final String PRIORITIES_CACHE = "priorities";
+    // 상태 목록(id → 이름·분류) — scrum 변경 리포트가 변경 기록의 상태 id 를 읽는 데 쓴다 (v0.0.109).
+    public static final String STATUSES_CACHE = "statuses";
 
     // STUDY: TTL 5분 — 스프린트 시작/종료, PR 생성/머지가 캐시에 반영되기까지의 최대 지연.
     //        두 캐시 모두 "자주 읽고 천천히 변하는" 외부 API 응답이라 동일 정책을 공유한다.
@@ -34,7 +36,7 @@ public class CacheConfig {
     public CacheManager cacheManager() {
         CaffeineCacheManager manager = new CaffeineCacheManager(
                 ACTIVE_SPRINT_CACHE, OPEN_PRS_CACHE, BUG_KNOWLEDGE_CACHE,
-                ISSUE_LINK_TYPES_CACHE, PRIORITIES_CACHE);
+                ISSUE_LINK_TYPES_CACHE, PRIORITIES_CACHE, STATUSES_CACHE);
         manager.setCaffeine(Caffeine.newBuilder()
                 .expireAfterWrite(CACHE_TTL)
                 .maximumSize(10));

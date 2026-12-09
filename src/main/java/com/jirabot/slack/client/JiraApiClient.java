@@ -80,6 +80,16 @@ public interface JiraApiClient {
     List<SprintIssue> getSprintIssues(int sprintId);
 
     /**
+     * since 이후 수정된 스프린트 이슈와 그 변경 기록(상태·담당자·SP·스프린트)을 가져온다 (v0.0.109).
+     * 기록은 since 보다 앞선 것도 섞여 있으니 호출측이 시각으로 거른다.
+     * 실패하면 예외를 던진다 — 빈 목록은 "변경 없음"과 구분되지 않기 때문이다.
+     */
+    List<com.jirabot.slack.client.dto.SprintIssueChanges> getSprintIssueChanges(int sprintId, java.time.Instant since);
+
+    /** 사이트의 상태 목록(id → 이름·분류). 캐시됨. 실패하면 예외 (v0.0.109). */
+    List<com.jirabot.slack.client.dto.StatusInfo> getStatuses();
+
+    /**
      * Kanban backlog 이슈를 조회한다 (스프린트에 포함되지 않은 이슈).
      * 검색 범위 확장용.
      */

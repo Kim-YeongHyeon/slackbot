@@ -1,22 +1,34 @@
 package com.jirabot.slack.service;
 
+import com.jirabot.slack.client.JiraApiClient;
 import com.jirabot.slack.client.SlackNotifier;
+import com.jirabot.slack.client.dto.IssueChange;
+import com.jirabot.slack.client.dto.SprintIssue;
+import com.jirabot.slack.client.dto.SprintIssueChanges;
+import com.jirabot.slack.client.dto.StatusInfo;
 import com.jirabot.slack.entity.IssueEntity;
 import com.jirabot.slack.entity.StatusCategory;
 import com.jirabot.slack.entity.UserMappingEntity;
 import com.jirabot.slack.repository.IssueRepository;
 import com.jirabot.slack.repository.UserMappingRepository;
+import java.time.Clock;
+import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.PageRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +41,7 @@ import org.springframework.stereotype.Service;
 public class ScrumReportServiceImpl implements ScrumReportService {
 
     private static final Logger log = LoggerFactory.getLogger(ScrumReportServiceImpl.class);
+    private static final ZoneId KST = ZoneId.of("Asia/Seoul");
 
     private final IssueRepository issueRepository;
     private final UserMappingRepository userMappingRepository;
@@ -38,21 +51,337 @@ public class ScrumReportServiceImpl implements ScrumReportService {
     //        봇 응답을 UI 와 일치시키기 위해 SP 집계에서 subtask 타입을 제외한다.
     private final String subtaskTypeName;
 
+    private final JiraApiClient jiraApiClient;
+    // 변경 리포트 기간 (v0.0.109): 직전 평일 windowStart ~ 오늘 windowEnd (KST). 스탠드업이 끝나는 시각과 시작하는 시각.
+    private final LocalTime windowStart;
+    private final LocalTime windowEnd;
+    private final Clock clock;
+
+    // STUDY: 생성자가 둘이면 Spring 은 어느 것으로 빈을 만들지 모른다 — @Autowired 로 운영용 생성자를 지정한다.
+    //        Clock 을 받는 생성자는 테스트가 "지금"을 고정하려고 쓴다 (LocalDate.now() 를 직접 부르면 테스트가 날짜에 묶인다).
+    // STUDY: LocalTime.parse 는 형식이 틀리면 DateTimeParseException — 빈 생성 실패로 기동이 멈춰 잘못된 설정이 바로 드러난다.
+    @Autowired
     public ScrumReportServiceImpl(IssueRepository issueRepository,
                                   UserMappingRepository userMappingRepository,
                                   SlackNotifier slackNotifier,
-                                  com.jirabot.slack.config.JiraProperties jiraProps) {
+                                  com.jirabot.slack.config.JiraProperties jiraProps,
+                                  JiraApiClient jiraApiClient,
+                                  @Value("${scrum.window-start:11:00}") String windowStart,
+                                  @Value("${scrum.window-end:10:15}") String windowEnd) {
+        this(issueRepository, userMappingRepository, slackNotifier, jiraProps, jiraApiClient,
+                LocalTime.parse(windowStart.strip()), LocalTime.parse(windowEnd.strip()), Clock.system(KST));
+    }
+
+    ScrumReportServiceImpl(IssueRepository issueRepository,
+                           UserMappingRepository userMappingRepository,
+                           SlackNotifier slackNotifier,
+                           com.jirabot.slack.config.JiraProperties jiraProps,
+                           JiraApiClient jiraApiClient,
+                           LocalTime windowStart, LocalTime windowEnd, Clock clock) {
         this.issueRepository = issueRepository;
         this.userMappingRepository = userMappingRepository;
         this.slackNotifier = slackNotifier;
         String base = jiraProps.baseUrl() == null ? "" : jiraProps.baseUrl();
         this.jiraBaseUrl = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
         this.subtaskTypeName = jiraProps.issueTypes().subtask();
+        this.jiraApiClient = jiraApiClient;
+        this.windowStart = windowStart;
+        this.windowEnd = windowEnd;
+        this.clock = clock;
     }
+
+    // ===== 변경 리포트 (v0.0.109) =====
 
     @Async("slackTaskExecutor")
     @Override
     public CompletableFuture<String> generateReport() {
+        try {
+            List<Object[]> sprintInfoList = issueRepository.findLatestSprintInfo(PageRequest.of(0, 1));
+            if (sprintInfoList.isEmpty()) {
+                return CompletableFuture.completedFuture(
+                        "스프린트 정보가 없습니다. `@지라 sync`로 동기화해주세요.");
+            }
+            int sprintId = (Integer) sprintInfoList.get(0)[0];
+            List<IssueEntity> sprintIssues = issueRepository.findBySprintId(sprintId);
+            if (sprintIssues.isEmpty()) {
+                return CompletableFuture.completedFuture("스프린트에 이슈가 없습니다.");
+            }
+            Window w = window(ZonedDateTime.now(clock), windowStart, windowEnd);
+            List<SprintIssueChanges> fetched;
+            try {
+                fetched = jiraApiClient.getSprintIssueChanges(sprintId, w.start().toInstant());
+            } catch (Exception e) {
+                // 빈 목록으로 넘기면 "바뀐 게 없다"는 거짓 보고가 된다 — 전체 리포트로 대신한다.
+                log.warn("Scrum change report: Jira changelog fetch failed, falling back to full report: {}",
+                        e.toString());
+                return CompletableFuture.completedFuture(
+                        ":warning: Jira 변경 기록을 가져오지 못해 전체 리포트로 대신 보여드려요.\n\n"
+                                + formatReport(sprintIssues));
+            }
+            String report = formatChangeReport(sprintId, sprintIssues, fetched, statusesById(), w);
+            log.info("Scrum change report generated sprint={} window={}~{} fetched={}",
+                    sprintId, w.start(), w.end(), fetched.size());
+            return CompletableFuture.completedFuture(report);
+        } catch (Exception e) {
+            log.error("Scrum change report generation failed: {}", e.toString());
+            return CompletableFuture.completedFuture("스크럼 리포트 생성에 실패했습니다: " + e.getMessage());
+        }
+    }
+
+    /** 리포트 기간. end 는 지금보다 늦지 않다. */
+    record Window(ZonedDateTime start, ZonedDateTime end) {}
+
+    // 상태 id → 이름·분류. 못 가져오면 빈 맵 — 리포트는 그대로 내되 상태는 변경 기록의 이름으로, 아이콘은 일반 이동으로 보인다.
+    private Map<String, StatusInfo> statusesById() {
+        try {
+            return jiraApiClient.getStatuses().stream()
+                    .filter(s -> s.id() != null)
+                    .collect(Collectors.toMap(StatusInfo::id, s -> s, (a, b) -> a));
+        } catch (Exception e) {
+            log.warn("Scrum change report: Jira status list fetch failed, using changelog names: {}", e.toString());
+            return Map.of();
+        }
+    }
+
+    // Jira 분류 키 → 이 봇의 분류 이름 (StatusCategory). 키는 언어와 무관하다.
+    private static String category(StatusInfo s) {
+        if (s == null || s.categoryKey() == null) return null;
+        return switch (s.categoryKey()) {
+            case "done" -> StatusCategory.DONE;
+            case "indeterminate" -> StatusCategory.IN_PROGRESS;
+            case "new" -> StatusCategory.TODO;
+            default -> null;
+        };
+    }
+
+    // 시작 = 직전 평일 startTime (월요일·주말엔 금요일), 끝 = min(지금, 오늘 endTime).
+    // 공휴일은 따로 계산하지 않는다.
+    static Window window(ZonedDateTime now, LocalTime startTime, LocalTime endTime) {
+        LocalDate today = now.toLocalDate();
+        ZonedDateTime todayEnd = today.atTime(endTime).atZone(now.getZone());
+        ZonedDateTime end = now.isBefore(todayEnd) ? now : todayEnd;
+        LocalDate prev = today.minusDays(1);
+        while (prev.getDayOfWeek() == DayOfWeek.SATURDAY || prev.getDayOfWeek() == DayOfWeek.SUNDAY) {
+            prev = prev.minusDays(1);
+        }
+        return new Window(prev.atTime(startTime).atZone(now.getZone()), end);
+    }
+
+    // 한 이슈의 기간 중 변경을 접은 결과. kind 는 사람 안에서의 정렬 순서이기도 하다.
+    private enum Kind {
+        DONE(":white_check_mark:"), STARTED(":hammer:"), MOVED(":arrows_counterclockwise:"),
+        ADDED(":new:"), ASSIGNEE(":busts_in_silhouette:"), POINTS(":pencil2:");
+
+        final String icon;
+
+        Kind(String icon) {
+            this.icon = icon;
+        }
+    }
+
+    private record ChangeLine(String assignee, Kind kind, String key, String text, double doneSp) {}
+
+    String formatChangeReport(int sprintId, List<IssueEntity> sprintIssues,
+                              List<SprintIssueChanges> fetched, Map<String, StatusInfo> statuses, Window w) {
+        Instant from = w.start().toInstant();
+        Instant to = w.end().toInstant();
+
+        List<ChangeLine> lines = new ArrayList<>();
+        for (SprintIssueChanges ic : fetched) {
+            ChangeLine line = summarize(ic, sprintId, from, to, statuses);
+            if (line != null) lines.add(line);
+        }
+
+        StringBuilder sb = new StringBuilder();
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("MM/dd(E) HH:mm", Locale.KOREAN);
+        sb.append(":clipboard: *스프린트 리포트 — 어제 대비 변경*\n");
+        sb.append(String.format("%s ~ %s · Jira 변경 기록 기준\n\n",
+                w.start().format(fmt), w.end().format(fmt)));
+
+        if (lines.isEmpty()) {
+            sb.append("이 기간에 바뀐 이슈가 없어요.\n\n");
+        } else {
+            // 사람 이름순, "미배정"은 맨 끝. 사람 안에서는 완료 → 시작 → 상태 이동 → 추가 → 담당 → SP.
+            Map<String, List<ChangeLine>> byAssignee = new java.util.TreeMap<>(
+                    Comparator.comparing((String a) -> "미배정".equals(a)).thenComparing(Comparator.naturalOrder()));
+            for (ChangeLine l : lines) {
+                byAssignee.computeIfAbsent(l.assignee(), k -> new ArrayList<>()).add(l);
+            }
+            byAssignee.forEach((assignee, list) -> {
+                sb.append(String.format(":bust_in_silhouette: *%s*\n", assignee));
+                list.stream()
+                        .sorted(Comparator.comparing(ChangeLine::kind).thenComparing(ChangeLine::key))
+                        .forEach(l -> sb.append("  ").append(l.kind().icon).append(' ').append(l.text()).append('\n'));
+            });
+            sb.append('\n');
+
+            // 미완료 이슈가 있는데 기간 중 변경이 없는 사람 — 한 줄로만.
+            java.util.Set<String> changed = byAssignee.keySet();
+            List<String> unchanged = sprintIssues.stream()
+                    .filter(i -> !StatusCategory.DONE.equals(i.getStatusCategory()))
+                    .map(IssueEntity::getAssignee)
+                    .filter(a -> a != null && !changed.contains(a))
+                    .distinct().sorted().toList();
+            if (!unchanged.isEmpty()) {
+                sb.append("변경 없음: ").append(String.join(", ", unchanged)).append('\n');
+            }
+        }
+
+        double completedSp = sprintIssues.stream()
+                .filter(i -> StatusCategory.DONE.equals(i.getStatusCategory()))
+                .filter(i -> !i.isSubtask())
+                .mapToDouble(i -> i.getStoryPoint() != null ? i.getStoryPoint() : 0)
+                .sum();
+        double totalSp = sprintIssues.stream()
+                .filter(i -> !i.isSubtask())
+                .mapToDouble(i -> i.getStoryPoint() != null ? i.getStoryPoint() : 0)
+                .sum();
+        double periodSp = lines.stream().mapToDouble(ChangeLine::doneSp).sum();
+        sb.append(String.format(":bar_chart: *완료: %.0f SP / 전체: %.0f SP*", completedSp, totalSp));
+        if (periodSp > 0) {
+            sb.append(String.format(" (기간 중 +%.0f SP 완료)", periodSp));
+        }
+        sb.append("\n_전체 목록: `@지라 scrum 전체`_");
+        return sb.toString();
+    }
+
+    // 한 이슈의 기간 안 기록을 접는다. 보여 줄 변경이 없으면 null.
+    private ChangeLine summarize(SprintIssueChanges ic, int sprintId, Instant from, Instant to,
+                                 Map<String, StatusInfo> statuses) {
+        SprintIssue issue = ic.issue();
+        List<IssueChange> inWindow = new ArrayList<>();
+        // 기간이 끝난 뒤 담당이 바뀌었으면 첫 변경의 이전 값이 기간 끝의 담당자다.
+        String assigneeAtEnd = issue.assignee();
+        IssueChange firstAssigneeAfter = null;
+        for (IssueChange c : sortedByTime(ic.changes())) {
+            Instant at = JiraSyncServiceImpl.parseInstant(c.created());
+            if (at == null) continue;
+            if (!at.isBefore(from) && at.isBefore(to)) {
+                inWindow.add(c);
+            } else if (!at.isBefore(to) && IssueChange.ASSIGNEE.equals(c.field()) && firstAssigneeAfter == null) {
+                firstAssigneeAfter = c;
+            }
+        }
+        if (firstAssigneeAfter != null) assigneeAtEnd = firstAssigneeAfter.from();
+
+        IssueChange firstStatus = first(inWindow, IssueChange.STATUS);
+        IssueChange lastStatus = last(inWindow, IssueChange.STATUS);
+        IssueChange firstAssignee = first(inWindow, IssueChange.ASSIGNEE);
+        IssueChange lastAssignee = last(inWindow, IssueChange.ASSIGNEE);
+        IssueChange firstSp = first(inWindow, IssueChange.STORY_POINTS);
+        IssueChange lastSp = last(inWindow, IssueChange.STORY_POINTS);
+
+        Instant created = JiraSyncServiceImpl.parseInstant(issue.created());
+        boolean createdInWindow = created != null && !created.isBefore(from) && created.isBefore(to);
+        boolean addedToSprint = inWindow.stream()
+                .filter(c -> IssueChange.SPRINT.equals(c.field()))
+                .anyMatch(c -> sprintIds(c.toId()).contains(String.valueOf(sprintId))
+                        && !sprintIds(c.fromId()).contains(String.valueOf(sprintId)));
+
+        List<String> parts = new ArrayList<>();
+        Kind kind = null;
+        boolean done = false;
+        // 상태는 id 로 비교한다 — 변경 기록의 이름은 이슈 필드와 언어가 달라(Done/완료) 이름으로는 분류를 못 찾는다.
+        if (firstStatus != null && !java.util.Objects.equals(statusKey(firstStatus, true), statusKey(lastStatus, false))) {
+            StatusInfo fromStatus = statuses.get(firstStatus.fromId());
+            StatusInfo toStatus = statuses.get(lastStatus.toId());
+            String fromCat = category(fromStatus);
+            String toCat = category(toStatus);
+            if (StatusCategory.DONE.equals(toCat)) {
+                kind = Kind.DONE;
+                done = true;
+            } else if (StatusCategory.TODO.equals(fromCat) && StatusCategory.IN_PROGRESS.equals(toCat)) {
+                kind = Kind.STARTED;
+            } else {
+                kind = Kind.MOVED;
+            }
+            parts.add(statusName(fromStatus, firstStatus.from()) + " → " + statusName(toStatus, lastStatus.to()));
+        }
+        if (createdInWindow || addedToSprint) {
+            // 새 이슈가 완료·시작이 아닌 이동(예: Backlog → 해야 할 일)만 했으면 "새로 추가"가 더 중요한 사실이다.
+            if (kind == null || kind == Kind.MOVED) kind = Kind.ADDED;
+            parts.add(0, "새로 추가");
+        }
+        if (firstAssignee != null && !java.util.Objects.equals(firstAssignee.from(), lastAssignee.to())) {
+            if (kind == null) kind = Kind.ASSIGNEE;
+            parts.add("담당 " + orUnassigned(firstAssignee.from()) + " → " + orUnassigned(lastAssignee.to()));
+        }
+        if (firstSp != null && !java.util.Objects.equals(spValue(firstSp.from()), spValue(lastSp.to()))) {
+            if (kind == null) kind = Kind.POINTS;
+            parts.add("SP " + spValue(firstSp.from()) + " → " + spValue(lastSp.to()));
+        }
+        if (kind == null) return null;
+
+        String text = String.format("%s %s%s — %s", issueLink(issue.key()), issue.summary(),
+                spText(issue.storyPoint() > 0 ? issue.storyPoint() : null), String.join(" · ", parts));
+        double doneSp = done && !issue.subtask() ? issue.storyPoint() : 0;
+        return new ChangeLine(orUnassigned(assigneeAtEnd), kind, issue.key(), text, doneSp);
+    }
+
+    private static List<IssueChange> sortedByTime(List<IssueChange> changes) {
+        List<IssueChange> sorted = new ArrayList<>(changes);
+        sorted.sort(Comparator.comparing(
+                (IssueChange c) -> JiraSyncServiceImpl.parseInstant(c.created()),
+                Comparator.nullsFirst(Comparator.naturalOrder())));
+        return sorted;
+    }
+
+    private static IssueChange first(List<IssueChange> changes, String field) {
+        return changes.stream().filter(c -> field.equals(c.field())).findFirst().orElse(null);
+    }
+
+    private static IssueChange last(List<IssueChange> changes, String field) {
+        IssueChange found = null;
+        for (IssueChange c : changes) {
+            if (field.equals(c.field())) found = c;
+        }
+        return found;
+    }
+
+    // 갔다가 돌아왔는지 비교할 값 — id 가 있으면 id, 없으면 이름.
+    private static String statusKey(IssueChange c, boolean fromSide) {
+        String id = fromSide ? c.fromId() : c.toId();
+        return id != null ? id : (fromSide ? c.from() : c.to());
+    }
+
+    // 표시 이름은 상태 목록의 이름(이슈 필드와 같은 언어)을 쓰고, 목록에 없으면 변경 기록의 이름을 쓴다.
+    private static String statusName(StatusInfo s, String changelogName) {
+        if (s != null && s.name() != null && !s.name().isBlank()) return s.name();
+        return nullToDash(changelogName);
+    }
+
+    // Sprint 기록의 id 목록 "1106, 1139, 1174" → {"1106","1139","1174"}
+    private static java.util.Set<String> sprintIds(String ids) {
+        if (ids == null || ids.isBlank()) return java.util.Set.of();
+        return java.util.Arrays.stream(ids.split(","))
+                .map(String::strip).filter(s -> !s.isEmpty())
+                .collect(Collectors.toSet());
+    }
+
+    // SP 기록 값 "2" / "2.0" / null → "2" / "2" / "-"
+    private static String spValue(String raw) {
+        if (raw == null || raw.isBlank()) return "-";
+        try {
+            double v = Double.parseDouble(raw.strip());
+            return v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
+        } catch (NumberFormatException e) {
+            return raw.strip();
+        }
+    }
+
+    private static String orUnassigned(String name) {
+        return name == null || name.isBlank() ? "미배정" : name;
+    }
+
+    private static String nullToDash(String s) {
+        return s == null || s.isBlank() ? "-" : s;
+    }
+
+    // ===== 전체 리포트 (`@지라 scrum 전체`, v0.0.108 까지의 scrum) =====
+
+    @Async("slackTaskExecutor")
+    @Override
+    public CompletableFuture<String> generateFullReport() {
         try {
             // STUDY: scrum 리포트는 현재 스프린트 이슈만 대상. backlog 이슈는 검색용으로만 동기화되므로 제외.
             List<Object[]> sprintInfoList = issueRepository.findLatestSprintInfo(PageRequest.of(0, 1));

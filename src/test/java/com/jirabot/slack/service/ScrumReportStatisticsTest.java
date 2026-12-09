@@ -32,7 +32,8 @@ class ScrumReportStatisticsTest {
     private final JiraProperties jiraProps = new JiraProperties(
             "https://example.atlassian.net", "u@x.com", "token", "PROJ", null, null);
     private final ScrumReportServiceImpl service =
-            new ScrumReportServiceImpl(issueRepository, userMappingRepository, slackNotifier, jiraProps);
+            new ScrumReportServiceImpl(issueRepository, userMappingRepository, slackNotifier, jiraProps,
+                    mock(com.jirabot.slack.client.JiraApiClient.class), "11:00", "10:15");
 
     @BeforeEach
     void setupSprintInfo() {

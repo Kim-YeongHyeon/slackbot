@@ -341,4 +341,108 @@ class JiraApiClientImplTest {
         server.enqueue(new MockResponse().setResponseCode(404).setBody("{\"errorMessages\":[\"not found\"]}"));
         assertThat(client.assignIssue("PROJ-404", "acc-123")).isFalse();
     }
+
+    // ===== scrum 변경 리포트 (v0.0.109) — 가상 데이터 =====
+
+    private static String sprintChangePage(int total, String... issues) {
+        return "{\"startAt\":0,\"maxResults\":50,\"total\":" + total + ",\"issues\":[" + String.join(",", issues) + "]}";
+    }
+
+    private static String issueWithHistories(String key, String histories) {
+        return "{\"key\":\"" + key + "\",\"fields\":{\"summary\":\"요약 " + key + "\","
+                + "\"status\":{\"name\":\"In Progress\",\"statusCategory\":{\"name\":\"진행 중\"}},"
+                + "\"assignee\":{\"displayName\":\"사람A\"},\"issuetype\":{\"name\":\"작업\",\"subtask\":false},"
+                + "\"created\":\"2026-11-01T10:00:00.000+0900\",\"updated\":\"2026-12-08T09:00:00.000+0900\"},"
+                + "\"changelog\":{\"startAt\":0,\"maxResults\":100,\"total\":1,\"histories\":[" + histories + "]}}";
+    }
+
+    @Test
+    void getSprintIssueChanges_requestsChangelogWithRelativeJql_andKeepsOnlyReportFields() throws Exception {
+        String history = "{\"created\":\"2026-12-08T09:00:00.000+0900\",\"items\":["
+                + "{\"field\":\"status\",\"fieldId\":\"status\",\"from\":\"10047\",\"fromString\":\"To Do\",\"to\":\"3\",\"toString\":\"In Progress\"},"
+                + "{\"field\":\"assignee\",\"fieldId\":\"assignee\",\"from\":\"acc-1\",\"fromString\":\"사람B\",\"to\":\"acc-2\",\"toString\":\"사람A\"},"
+                + "{\"field\":\"Story Points\",\"fieldId\":\"customfield_10036\",\"from\":\"\",\"fromString\":\"2\",\"to\":\"\",\"toString\":\"3\"},"
+                + "{\"field\":\"Sprint\",\"fieldId\":\"customfield_10020\",\"from\":\"41\",\"fromString\":\"S4\",\"to\":\"41, 42\",\"toString\":\"S4, S5\"},"
+                + "{\"field\":\"description\",\"fieldId\":\"description\",\"fromString\":\"a\",\"toString\":\"b\"},"
+                + "{\"field\":\"Comment\",\"fieldId\":\"comment\",\"toString\":\"hi\"}"
+                + "]}";
+        server.enqueue(new MockResponse().setHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .setBody(sprintChangePage(1, issueWithHistories("PROJ-1", history))));
+
+        var since = java.time.Instant.now().minus(java.time.Duration.ofHours(23));
+        var result = client.getSprintIssueChanges(42, since);
+
+        var req = server.takeRequest();
+        assertThat(req.getRequestUrl().encodedPath()).isEqualTo("/rest/agile/1.0/sprint/42/issue");
+        assertThat(req.getRequestUrl().queryParameter("expand")).isEqualTo("changelog");
+        // 23h = 1380분 + 여유 5분 (상대 분이라 Jira 계정 시간대와 무관)
+        assertThat(req.getRequestUrl().queryParameter("jql")).matches("updated >= -138[45]m");
+        assertThat(req.getRequestUrl().queryParameter("fields")).contains("statuscategorychangedate");
+
+        assertThat(result).hasSize(1);
+        assertThat(result.get(0).issue().key()).isEqualTo("PROJ-1");
+        assertThat(result.get(0).changes()).extracting(
+                        com.jirabot.slack.client.dto.IssueChange::field,
+                        com.jirabot.slack.client.dto.IssueChange::from,
+                        com.jirabot.slack.client.dto.IssueChange::to)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("status", "To Do", "In Progress"),
+                        org.assertj.core.groups.Tuple.tuple("assignee", "사람B", "사람A"),
+                        org.assertj.core.groups.Tuple.tuple("storyPoints", "2", "3"),
+                        org.assertj.core.groups.Tuple.tuple("sprint", "S4", "S4, S5"));
+        // 상태·스프린트 비교는 언어와 무관한 id 로 한다 (변경 기록 이름은 이슈 필드와 언어가 다를 수 있음)
+        assertThat(result.get(0).changes()).extracting(
+                        com.jirabot.slack.client.dto.IssueChange::fromId,
+                        com.jirabot.slack.client.dto.IssueChange::toId)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("10047", "3"),
+                        org.assertj.core.groups.Tuple.tuple("acc-1", "acc-2"),
+                        org.assertj.core.groups.Tuple.tuple(null, null),
+                        org.assertj.core.groups.Tuple.tuple("41", "41, 42"));
+        assertThat(result.get(0).changes()).allMatch(c -> "2026-12-08T09:00:00.000+0900".equals(c.created()));
+    }
+
+    @Test
+    void getSprintIssueChanges_followsPages() throws Exception {
+        String empty = "";
+        server.enqueue(new MockResponse().setHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .setBody(sprintChangePage(3, issueWithHistories("PROJ-1", empty), issueWithHistories("PROJ-2", empty))));
+        server.enqueue(new MockResponse().setHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .setBody(sprintChangePage(3, issueWithHistories("PROJ-3", empty))));
+
+        var result = client.getSprintIssueChanges(42, java.time.Instant.now().minusSeconds(3600));
+
+        assertThat(result).extracting(r -> r.issue().key()).containsExactly("PROJ-1", "PROJ-2", "PROJ-3");
+        assertThat(server.takeRequest().getRequestUrl().queryParameter("startAt")).isEqualTo("0");
+        assertThat(server.takeRequest().getRequestUrl().queryParameter("startAt")).isEqualTo("2");
+    }
+
+    @Test
+    void getStatuses_parsesIdNameAndCategoryKey() throws Exception {
+        server.enqueue(new MockResponse().setHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
+                .setBody("[{\"id\":\"3\",\"name\":\"진행 중\",\"statusCategory\":{\"key\":\"indeterminate\",\"name\":\"진행 중\"}},"
+                        + "{\"id\":\"10048\",\"name\":\"완료\",\"statusCategory\":{\"key\":\"done\",\"name\":\"완료\"}}]"));
+
+        assertThat(client.getStatuses()).containsExactly(
+                new com.jirabot.slack.client.dto.StatusInfo("3", "진행 중", "indeterminate"),
+                new com.jirabot.slack.client.dto.StatusInfo("10048", "완료", "done"));
+        assertThat(server.takeRequest().getPath()).isEqualTo("/rest/api/3/status");
+    }
+
+    @Test
+    void getStatuses_httpError_throws() {
+        // 빈 목록을 돌려주면 5분 캐시에 남는다 — 예외는 캐시되지 않는다
+        server.enqueue(new MockResponse().setResponseCode(503));
+
+        assertThatThrownBy(() -> client.getStatuses()).isInstanceOf(Exception.class);
+    }
+
+    @Test
+    void getSprintIssueChanges_httpError_throwsInsteadOfEmpty() {
+        // 빈 목록을 돌려주면 리포트가 "바뀐 게 없다"고 거짓 보고한다
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("{\"errorMessages\":[\"boom\"]}"));
+
+        assertThatThrownBy(() -> client.getSprintIssueChanges(42, java.time.Instant.now().minusSeconds(3600)))
+                .isInstanceOf(Exception.class);
+    }
 }

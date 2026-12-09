@@ -67,7 +67,8 @@ public class SlackEventController {
             *키워드 명령 (즉시 실행):*
               `@지라 help` — 이 도움말 표시
               `@지라 안녕` — 인사 + 사용법 안내
-              `@지라 scrum` — 스프린트 일일 리포트
+              `@지라 scrum` — 직전 평일 11:00 ~ 오늘 10:15 에 바뀐 이슈 (사람별)
+              `@지라 scrum 전체` — 사람별 진행 중·해야 할 일 전체 목록
               `@지라 내작업` — 내 진행 중인 작업 조회
               `@지라 작업 김영현` — 특정 팀원의 작업 조회
               `@지라 등록 <Jira 사용자명>` — 내 Slack ↔ Jira 계정 연결
@@ -257,10 +258,11 @@ public class SlackEventController {
     private void routeCommand(SlackEventInner event, String cleaned) {
         String lower = cleaned.toLowerCase();
 
-        // 1차: 키워드 매칭 (스레드 안밖 모두 동작)
-        switch (lower) {
+        // 1차: 키워드 매칭 (스레드 안밖 모두 동작). 공백은 한 칸으로 접는다 — "scrum  전체" 도 키워드로 (v0.0.109).
+        switch (lower.replaceAll("\\s+", " ")) {
             case "help", "도움말" -> { handleHelp(event); return; }
             case "scrum", "스크럼" -> { handleScrum(event); return; }
+            case "scrum 전체", "scrum all", "스크럼 전체" -> { handleFullScrum(event); return; }
             case "내작업", "my" -> { handleMyWork(event); return; }
             case "sync", "동기화" -> { handleSync(event); return; }
             case "완료", "done" -> { handleComplete(event); return; }
@@ -1199,6 +1201,18 @@ public class SlackEventController {
                 .thenAccept(report -> reply(event, report))
                 .exceptionally(ex -> {
                     log.warn("Scrum report failed: {}", ex.toString());
+                    replyThread(event, ":x: 스크럼 리포트 생성 중 오류가 발생했어요.");
+                    return null;
+                });
+    }
+
+    // v0.0.109: `scrum` 은 변경 리포트가 됐고, 기존 전체 목록은 `scrum 전체` 로 남긴다.
+    private void handleFullScrum(SlackEventInner event) {
+        log.info("Full scrum report requested by user={}", event.user());
+        scrumReportService.generateFullReport()
+                .thenAccept(report -> reply(event, report))
+                .exceptionally(ex -> {
+                    log.warn("Full scrum report failed: {}", ex.toString());
                     replyThread(event, ":x: 스크럼 리포트 생성 중 오류가 발생했어요.");
                     return null;
                 });

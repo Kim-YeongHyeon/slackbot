@@ -2,11 +2,16 @@ package com.jirabot.slack.client;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.jirabot.slack.client.dto.IssueChange;
 import com.jirabot.slack.client.dto.IssueClassification;
 import com.jirabot.slack.client.dto.JiraCreateResponse;
 import com.jirabot.slack.client.dto.SprintInfo;
 import com.jirabot.slack.client.dto.SprintIssue;
+import com.jirabot.slack.client.dto.SprintIssueChanges;
+import com.jirabot.slack.client.dto.StatusInfo;
 import com.jirabot.slack.config.JiraProperties;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -393,6 +398,107 @@ public class JiraApiClientImpl implements JiraApiClient {
             log.error("Failed to get sprint issues: {}", e.toString());
         }
         return result;
+    }
+
+    // v0.0.109 scrum 변경 리포트. 스프린트 이슈 API 에 jql·expand=changelog 를 붙이면 기간 안에 수정된 이슈만
+    // 변경 기록과 함께 한 번에 온다(스프린트 216건 중 하루치 ≈ 40건 실측).
+    // STUDY: JQL 날짜 리터럴("2026/12/08 11:00")은 API 계정 프로필의 시간대로 해석돼 서버 시간대와 어긋날 수 있다.
+    //        상대 분(-1500m)은 시간대와 무관하다. 경계 오차는 여유 5분으로 덮고, 정확한 경계는 호출측이 기록 시각으로 거른다.
+    // STUDY: jql 은 URI 변수({jql})로 넘겨 공백·'>'·'=' 를 값 전체로 인코딩한다 (리터럴로 넣으면 '=' 가 그대로 남는다).
+    @Override
+    public List<SprintIssueChanges> getSprintIssueChanges(int sprintId, Instant since) {
+        long minutes = Math.max(0, Duration.between(since, Instant.now()).toMinutes()) + 5;
+        String jql = "updated >= -" + minutes + "m";
+        List<SprintIssueChanges> result = new ArrayList<>();
+        int startAt = 0;
+        while (true) {
+            final int offset = startAt;
+            String json = jiraWebClient.get()
+                    .uri(uri -> uri.path("/rest/agile/1.0/sprint/{sprintId}/issue")
+                            .queryParam("jql", "{jql}")
+                            .queryParam("fields", "{fields}")
+                            .queryParam("expand", "changelog")
+                            .queryParam("maxResults", 50)
+                            .queryParam("startAt", offset)
+                            .build(sprintId, jql, sprintFields))
+                    .retrieve().bodyToMono(String.class).block();
+            JsonNode root;
+            try {
+                root = objectMapper.readTree(json);
+            } catch (Exception e) {
+                throw new IllegalStateException("Jira 변경 기록 응답을 읽지 못했습니다: " + e.getMessage(), e);
+            }
+            JsonNode issues = root.path("issues");
+            for (JsonNode issue : issues) {
+                JsonNode changelog = issue.path("changelog");
+                int histories = changelog.path("histories").size();
+                if (changelog.path("total").asInt(histories) > histories) {
+                    log.warn("Changelog truncated key={} total={} returned={}",
+                            issue.path("key").asText(), changelog.path("total").asInt(), histories);
+                }
+                result.add(new SprintIssueChanges(parseSprintIssue(issue), parseChanges(changelog)));
+            }
+            startAt += issues.size();
+            if (issues.isEmpty() || startAt >= root.path("total").asInt()) break;
+        }
+        log.info("Sprint changes fetched sprint={} since={} issues={}", sprintId, since, result.size());
+        return result;
+    }
+
+    // 변경 기록에서 scrum 리포트가 보는 필드만 남긴다. 설명·댓글·링크 같은 수정은 버린다.
+    // STUDY: SP 필드 id(customfield_*)는 사이트마다 달라 이름이 아니라 설정의 SP 필드 id 로 맞춘다.
+    List<IssueChange> parseChanges(JsonNode changelog) {
+        List<IssueChange> out = new ArrayList<>();
+        for (JsonNode history : changelog.path("histories")) {
+            String created = history.path("created").asText(null);
+            for (JsonNode item : history.path("items")) {
+                String fieldId = item.path("fieldId").asText("");
+                String field = item.path("field").asText("");
+                if ("status".equals(fieldId)) {
+                    out.add(change(IssueChange.STATUS, item, created));
+                } else if ("assignee".equals(fieldId)) {
+                    out.add(change(IssueChange.ASSIGNEE, item, created));
+                } else if (fieldId.equals(props.storyPointField())) {
+                    out.add(change(IssueChange.STORY_POINTS, item, created));
+                } else if ("Sprint".equalsIgnoreCase(field)) {
+                    out.add(change(IssueChange.SPRINT, item, created));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static IssueChange change(String field, JsonNode item, String created) {
+        return new IssueChange(field,
+                blankToNull(item.path("fromString").asText(null)), blankToNull(item.path("toString").asText(null)),
+                blankToNull(item.path("from").asText(null)), blankToNull(item.path("to").asText(null)),
+                created);
+    }
+
+    // v0.0.109: 상태 id → 이름·분류. 변경 기록은 상태를 id 와 (이슈 필드와 다른 언어의) 이름으로만 준다.
+    // STUDY: 사이트 설정이라 거의 안 바뀐다 — @Cacheable(5분 TTL). 실패는 예외로 던져 캐시에 빈 목록이 남지 않게 한다
+    //        (@Cacheable 은 예외가 난 호출의 결과를 저장하지 않는다).
+    @Override
+    @org.springframework.cache.annotation.Cacheable(com.jirabot.slack.config.CacheConfig.STATUSES_CACHE)
+    public List<StatusInfo> getStatuses() {
+        String json = jiraWebClient.get().uri("/rest/api/3/status")
+                .retrieve().bodyToMono(String.class).block();
+        JsonNode arr;
+        try {
+            arr = objectMapper.readTree(json);
+        } catch (Exception e) {
+            throw new IllegalStateException("Jira 상태 목록 응답을 읽지 못했습니다: " + e.getMessage(), e);
+        }
+        List<StatusInfo> result = new ArrayList<>();
+        for (JsonNode s : arr) {
+            result.add(new StatusInfo(s.path("id").asText(null), s.path("name").asText(null),
+                    s.path("statusCategory").path("key").asText(null)));
+        }
+        return result;
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isBlank() ? null : s;
     }
 
     @Override
