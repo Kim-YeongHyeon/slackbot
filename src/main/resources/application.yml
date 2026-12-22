@@ -257,6 +257,30 @@ ci-alert:
     go-check-prompt-file: ${CI_ALERT_GO_CHECK_PROMPT_FILE:prompts/go-check-fix-agent.md}
     go-check-max-files: ${CI_ALERT_GO_CHECK_MAX_FILES:30}
 
+# envector nightly 추이 리포트 (v0.0.110). 매일 09:00 에 #sol-dev-alarm 에서 지난 7일치 nightly
+# (resource report 스레드의 서비스별 CPU·메모리, 벤치마크 스레드의 QPS·latency, export/import 소요 시간)를 다시 읽어
+# 같은 데이터셋끼리 비교하고, 모델이 쓴 설명을 같은 채널에 새 글로 올린다. 기록은 DB 에 쌓지 않는다.
+nightly-report:
+  enabled: ${NIGHTLY_REPORT_ENABLED:true}
+  cron: "${NIGHTLY_REPORT_CRON:0 0 9 * * *}"
+  zone: Asia/Seoul
+  channel: ${NIGHTLY_REPORT_CHANNEL:${ci-alert.channel}}
+  alert-bot-ids: ${NIGHTLY_REPORT_BOT_IDS:${ci-alert.alert-bot-ids}}
+  model: ${NIGHTLY_REPORT_MODEL:claude-opus-5-6}
+  effort: ${NIGHTLY_REPORT_EFFORT:medium}
+  lookback-days: ${NIGHTLY_REPORT_LOOKBACK_DAYS:7}
+  bench-window-hours: 3
+  timeout-seconds: ${NIGHTLY_REPORT_TIMEOUT_SECONDS:180}
+  prompt-file: ${NIGHTLY_REPORT_PROMPT_FILE:prompts/nightly-trend-report.md}
+  # "크게" 바뀌었다고 볼 기준 — 이전 nightly 중앙값 대비. CPU·메모리는 절대 차이 하한도 함께 넘어야 한다.
+  thresholds:
+    speed-pct: 10
+    cpu-pct: 20
+    cpu-min-cores: 0.1
+    mem-pct: 15
+    mem-min-mib: 50
+    recall-abs: 0.01
+
 # STUDY: Actuator. /actuator/health = 헬스체크. Phase 1에서는 별도 /health 컨트롤러도 제공.
 management:
   endpoints:

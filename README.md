@@ -28,6 +28,7 @@ Slack 채널에서 자연어로 메시지를 보내면 AI가 자동 분류하여
 | Safari 에서 ngrok 경고 페이지 재등장 방지 | ngrok 무료 도메인으로 들어온 요청에 Go 봇이 경고 통과 쿠키를 일반 쿠키(Lax·Secure·1년)로 다시 심어, Safari 의 iframe·fetch 요청(임베드 Grafana 등)도 통과 — v0.0.107 |
 | 리뷰 화면 시리즈 이동 | 리뷰 화면에서 다른 아티팩트 링크(시리즈 목차)를 누르면 그 편의 리뷰 화면으로 넘어가, 댓글이 단 편에서만 보이고 그 편에 저장됨 — v0.0.108 |
 | scrum 변경 리포트 | `@지라 scrum` 은 직전 평일 11:00 ~ 오늘 10:15 에 바뀐 이슈만 사람별로(Jira 변경 기록 기준), 전체 목록은 `@지라 scrum 전체` — v0.0.109 |
+| envector nightly 추이 리포트 | 매일 09:00 #sol-dev-alarm 의 지난 7일 nightly(속도·CPU·메모리)를 같은 데이터셋끼리 비교해, 크게 바뀐 것과 추세를 Opus 5.6(effort medium)이 정리해 같은 채널에 올림 — v0.0.110 |
 | 채널 제한 | 허용된 채널에서만 봇 동작 |
 
 ### 성능/안정성 (v0.0.21)
@@ -188,6 +189,47 @@ sudo docker run --rm -v "$PWD/rag":/rag -w /rag python:3.12-slim \
 설정(`application.yml` 의 `rag.*`): `RAG_ENABLED`(기본 true), `RAG_BASE_URL`, `RAG_TOP_K`(6), `RAG_SEARCH_TIMEOUT_SECONDS`(20), `RAG_ANSWER_TIMEOUT_SECONDS`(90), `RAG_MODEL`(비면 `claude.model`).
 
 다음 단계: 검색 백엔드를 envector 로 바꾸고, 그다음 hybrid 검색을 붙인다(v0.0.101 이후). 지금은 `backend: local`(이 서버 메모리의 벡터)로 찾는다.
+
+### envector nightly 추이 리포트 (v0.0.110)
+
+envector nightly 는 하룻밤에 #sol-dev-alarm 에 글 4개를 올린다. 매일 09:00(KST, 주말 포함) 봇이 지난 7일치를 다시 읽어
+가장 최근 nightly 를 이전 nightly 들과 비교하고, 그 설명을 같은 채널에 새 글로 올린다.
+
+| 알림 글 | 읽는 값 |
+|---|---|
+| `Run Success - ci-runner@…, k3s-client-decrypt` 스레드의 Benchmark Result | Dataset, QPS, latency p95/p99, load_dur, recall |
+| `… k3s-kms-decrypt` 스레드 | 같음 |
+| `Nightly k3s export/import test passed` | 번들 크기, export·import 소요 시간, failed_indexes |
+| `Nightly k3s resource report … — vdb-k3s: success` 스레드 (table 블록) | 시나리오(vdb-client / vdb-kms / export-import)별 서비스의 memory peak, CPU avg/peak |
+
+- **기록은 DB 에 쌓지 않는다.** 원본이 채널에 남아 있으니 매번 지난 7일치를 다시 읽는다(하루 Slack API 약 30회).
+  새 테이블·보관 기간 정리가 없고, 배포 첫날부터 지난 기록이 채워진다.
+- 한 nightly = resource report 하나 + 같은 run 의 export/import + 그 앞 3시간 안의 벤치마크 글. 같은 날 앞선 run 이
+  있으면(수동 재실행) 그 run 의 export/import 뒤부터만 벤치마크로 본다.
+- **같은 데이터셋끼리만 비교한다.** 12/21 까지는 1,000,000 vectors, 12/22 부터는 10,000 vectors 라 서로 비교하지 않는다.
+- 변화량은 Java 가 계산한다. 기준값은 이전 nightly 들의 **중앙값**(하루 튄 값에 끌려가지 않게)이고, 아래를 넘으면
+  "크게 바뀜"이다. CPU·메모리는 작은 값의 잡음(0.00 → 0.01 core)을 거르려고 절대 차이 하한도 함께 본다.
+
+  | 지표 | 기준 (설정 `nightly-report.thresholds.*`) |
+  |---|---|
+  | 속도 — QPS(높을수록 좋음), latency·load_dur·export/import 시간(낮을수록 좋음) | ±10% |
+  | CPU avg/peak | ±20% 이면서 0.1 core 이상 |
+  | memory peak | ±15% 이면서 50 MiB 이상 |
+  | recall | ±0.01 |
+- 설명은 `claude -p --model claude-opus-5-6 --effort medium` 이 쓴다(도구·MCP 없이 한 번만, `prompts/nightly-trend-report.md`).
+  모델에는 계산을 시키지 않고 주어진 숫자만 쓰게 한다. 알림 글은 `<data>` 로 감싸 그 안의 지시를 따르지 않게 한다.
+  실측: 7,983자 입력에 8초. CLI(2.1.322)가 새 모델 이름을 몰라 stderr 에 `unrecognized_model` 경고를 내지만 응답은 정상이다.
+- 실패 처리
+  - 지난 24시간 안에 resource report 가 없으면 `:warning: 지난밤 nightly resource report 가 없어요 (마지막: …)` 한 줄.
+  - 모델이 실패하면(180초 타임아웃, 2회) 기준을 넘은 변화 목록만 올린다.
+  - Slack 읽기가 실패하면 경고 한 줄 — 아침에 글이 없으면 꺼진 건지 nightly 가 안 돈 건지 구분할 수 없어서.
+- 수동 실행(관리자): `POST /api/admin/nightly-report/run` 에 `{"dryRunUser":"U…"}` 를 주면 그 사람 DM 으로만,
+  본문 없이 부르면 채널에 올린다.
+- 설정(`application.yml` 의 `nightly-report.*`): `NIGHTLY_REPORT_ENABLED`(true), `NIGHTLY_REPORT_CRON`(`0 0 9 * * *`),
+  `NIGHTLY_REPORT_CHANNEL`·`NIGHTLY_REPORT_BOT_IDS`(비면 `ci-alert` 의 채널·알림 앱), `NIGHTLY_REPORT_MODEL`(`claude-opus-5-6`),
+  `NIGHTLY_REPORT_EFFORT`(`medium`), `NIGHTLY_REPORT_LOOKBACK_DAYS`(7), `NIGHTLY_REPORT_TIMEOUT_SECONDS`(180).
+- 함께 고친 것: Slack WebClient 의 응답 버퍼를 8MB 로 늘렸다. 블록이 든 `conversations.history` 200건 한 페이지가 기본 256KB 를
+  넘어 `DataBufferLimitException` 이 났다.
 
 ### scrum 리포트를 변경분만 (v0.0.109)
 
@@ -1263,6 +1305,7 @@ slackbot/
 │   ├── repository/     # JPA Repositories
 │   ├── config/         # SecurityConfig, AsyncConfig, WebClientConfig, Properties
 │   ├── filter/         # SlackSignatureFilter, CachedBodyFilter
+│   ├── nightly/        # NightlyReportService, NightlyCollector, NightlyParser, NightlyTrend, NightlyTrendAnalyzer (v0.0.110)
 │   └── dto/            # IssueCreateCommand, SlackEventEnvelope, SlackEventInner
 ├── bot/                # Go Slack Bot (프록시)
 ├── prompts/            # AI 프롬프트 파일

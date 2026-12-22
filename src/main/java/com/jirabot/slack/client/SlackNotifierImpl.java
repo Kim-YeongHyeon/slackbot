@@ -4,16 +4,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jirabot.slack.client.dto.SlackHistoryMessage;
+import com.jirabot.slack.client.dto.SlackRawMessage;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.util.UriBuilder;
 
 // STUDY: Slack chat.postMessage API로 스레드 댓글을 남긴다.
 //        thread_ts 파라미터를 보내면 해당 메시지의 스레드에 댓글이 달린다.
@@ -36,8 +40,13 @@ public class SlackNotifierImpl implements SlackNotifier {
                 .baseUrl("https://slack.com/api")
                 .defaultHeader("Authorization", "Bearer " + botToken)
                 .defaultHeader("Content-Type", "application/json; charset=utf-8")
+                // STUDY: WebClient 는 응답 본문을 기본 256KB 까지만 메모리에 모은다. 블록이 든 conversations.history
+                //        한 페이지(200건)는 이를 넘어 DataBufferLimitException 이 났다 (실측 2026-12-22, v0.0.110).
+                .codecs(c -> c.defaultCodecs().maxInMemorySize(MAX_RESPONSE_BYTES))
                 .build();
     }
+
+    static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
     @Override
     public void postThreadReply(String channel, String threadTs, String text) {
@@ -326,6 +335,81 @@ public class SlackNotifierImpl implements SlackNotifier {
             log.warn("Slack conversations.history errored: {}", e.toString());
             return Optional.empty();
         }
+    }
+
+    // STUDY: oldest 는 정수 초로 보낸다. 실측(2026-12-22) — Instant 를 "1797312345.9159715" 처럼 소수 7자리로 보내면
+    //        Slack 이 ok=true 에 빈 목록을 돌려줬다 (ts 형식은 소수 6자리까지). 정수 초면 하루 단위 조회에 충분하다.
+    static final int HISTORY_PAGE_LIMIT = 200;
+    static final int HISTORY_MAX_PAGES = 20;
+
+    @Override
+    public List<SlackRawMessage> getChannelHistory(String channel, Instant oldest) {
+        List<SlackRawMessage> out = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < HISTORY_MAX_PAGES; page++) {
+            String pageCursor = cursor;
+            JsonNode node = getApi("/conversations.history", uri -> {
+                uri.queryParam("channel", channel)
+                        .queryParam("oldest", oldest.getEpochSecond())
+                        .queryParam("limit", HISTORY_PAGE_LIMIT);
+                if (pageCursor != null) {
+                    uri.queryParam("cursor", pageCursor);
+                }
+            });
+            node.path("messages").forEach(m -> out.add(toRaw(m)));
+            cursor = node.path("response_metadata").path("next_cursor").asText("");
+            if (!node.path("has_more").asBoolean(false) || cursor.isEmpty()) {
+                return out;
+            }
+        }
+        log.warn("Slack conversations.history stopped after {} pages channel={}", HISTORY_MAX_PAGES, channel);
+        return out;
+    }
+
+    @Override
+    public List<SlackRawMessage> getThreadReplies(String channel, String threadTs) {
+        JsonNode node = getApi("/conversations.replies", uri -> uri.queryParam("channel", channel)
+                .queryParam("ts", threadTs).queryParam("limit", 200));
+        List<SlackRawMessage> out = new ArrayList<>();
+        for (JsonNode m : node.path("messages")) {
+            if (!threadTs.equals(m.path("ts").asText())) {
+                out.add(toRaw(m));
+            }
+        }
+        return out;
+    }
+
+    // ok=false 나 호출 실패를 예외로 바꾼다 — 읽기 결과를 "글 없음"으로 잘못 해석하지 않게.
+    private JsonNode getApi(String path, Consumer<UriBuilder> params) {
+        String response;
+        try {
+            response = slackWebClient.get()
+                    .uri(uri -> {
+                        uri.path(path);
+                        params.accept(uri);
+                        return uri.build();
+                    })
+                    .retrieve().bodyToMono(String.class).block();
+        } catch (Exception e) {
+            throw new IllegalStateException("Slack " + path + " call failed: " + e.getMessage(), e);
+        }
+        JsonNode node;
+        try {
+            node = objectMapper.readTree(response == null ? "{}" : response);
+        } catch (Exception e) {
+            throw new IllegalStateException("Slack " + path + " returned unreadable JSON", e);
+        }
+        if (!node.path("ok").asBoolean(false)) {
+            throw new IllegalStateException("Slack " + path + " failed: " + node.path("error").asText("unknown"));
+        }
+        return node;
+    }
+
+    private SlackRawMessage toRaw(JsonNode m) {
+        JsonNode blocks = m.path("blocks").isArray() ? m.path("blocks") : objectMapper.createArrayNode();
+        return new SlackRawMessage(m.path("ts").asText(), m.path("text").asText(""), m.path("bot_id").asText(null),
+                m.path("subtype").asText(null), m.path("thread_ts").asText(null), m.path("reply_count").asInt(0),
+                blocks);
     }
 
     private JsonNode callApi(String path, Map<String, Object> body) throws Exception {

@@ -1,6 +1,8 @@
 package com.jirabot.slack.client;
 
 import com.jirabot.slack.client.dto.SlackHistoryMessage;
+import com.jirabot.slack.client.dto.SlackRawMessage;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -85,4 +87,18 @@ public interface SlackNotifier {
      * 채널 최상위 메시지 한 건을 ts 로 읽는다 (conversations.history, channels:history).
      */
     Optional<SlackHistoryMessage> getMessage(String channel, String ts);
+
+    /**
+     * 채널 최상위 메시지를 oldest 이후 전부 읽는다 (conversations.history, 페이지 넘김, 최신순). 블록 포함.
+     *
+     * @throws IllegalStateException Slack 이 오류를 돌려주거나 호출이 실패하면 — 빈 목록과 "글 없음"을 구분하려고 던진다
+     */
+    List<SlackRawMessage> getChannelHistory(String channel, Instant oldest);
+
+    /**
+     * 스레드의 답글을 블록까지 읽는다 (conversations.replies, 오래된 순, 부모 글 제외).
+     *
+     * @throws IllegalStateException Slack 이 오류를 돌려주거나 호출이 실패하면
+     */
+    List<SlackRawMessage> getThreadReplies(String channel, String threadTs);
 }
