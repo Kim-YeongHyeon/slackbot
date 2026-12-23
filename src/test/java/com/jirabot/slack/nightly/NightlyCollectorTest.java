@@ -125,7 +125,7 @@ class NightlyCollectorTest {
     }
 
     @Test
-    void earlierRunInsideTheWindowDoesNotLeakItsBenchmarks() {
+    void twoRunsInsideOneWindowStaySeparate() {
         // 같은 날 두 번 돌았다: 앞 run(벤치마크 + export/import, resource report 없음) → 뒷 run(4개 글 모두)
         long early = NIGHT1 - 4000;
         SlackRawMessage earlyBench = post(ts(early), NightlyFixtures.benchText("k3s-old"), 1);
@@ -139,11 +139,65 @@ class NightlyCollectorTest {
         history.add(earlyExport);
         when(slack.getChannelHistory(eq(CH), any())).thenReturn(history);
 
-        NightlyRun run = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW).get(0);
+        List<NightlyRun> runs = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW);
 
-        assertThat(run.bench()).extracting(b -> b.label()).containsExactly("k3s-client");
-        assertThat(run.condition()).isEqualTo("10000 vectors, 512D");
-        assertThat(run.exportImport().indexes()).isEqualTo("idx10k");
+        assertThat(runs).hasSize(2);
+        assertThat(runs.get(0).bench()).extracting(b -> b.label()).containsExactly("k3s-old");
+        assertThat(runs.get(0).condition()).isEqualTo("1000000 vectors, 512D");
+        assertThat(runs.get(0).exportImport().indexes()).isEqualTo("idx1m");
+        assertThat(runs.get(1).bench()).extracting(b -> b.label()).containsExactly("k3s-client");
+        assertThat(runs.get(1).condition()).isEqualTo("10000 vectors, 512D");
+        assertThat(runs.get(1).exportImport().indexes()).isEqualTo("idx10k");
+    }
+
+    @Test
+    void nightWithoutResourceReportStillCounts() {
+        // 첫 밤은 resource report 글이 없다 — 벤치마크와 export/import 만으로 한 nightly 다
+        night(NIGHT1, "101", "aaa11111", 1400.0, "0.92");
+        night(NIGHT2, "102", "bbb22222", 700.0, "0.92");
+        List<SlackRawMessage> history = new java.util.ArrayList<>(nightPosts(NIGHT1, "101", "aaa11111").subList(0, 3));
+        history.addAll(nightPosts(NIGHT2, "102", "bbb22222"));
+        when(slack.getChannelHistory(eq(CH), any())).thenReturn(history);
+
+        List<NightlyRun> runs = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW);
+
+        assertThat(runs).extracting(NightlyRun::commit).containsExactly("aaa11111", "bbb22222");
+        NightlyRun noReport = runs.get(0);
+        assertThat(noReport.hasReport()).isFalse();
+        assertThat(noReport.postTs()).isEqualTo(ts(NIGHT1 + 2700));
+        assertThat(noReport.resources()).isEmpty();
+        assertThat(noReport.bench()).singleElement().satisfies(b -> assertThat(b.qps()).isEqualTo(1400.0));
+        assertThat(noReport.exportImport().exportSec()).isEqualTo(26.0);
+        assertThat(runs.get(1).hasReport()).isTrue();
+        assertThat(runs.get(1).postTs()).isEqualTo(ts(NIGHT2 + 3000));
+    }
+
+    @Test
+    void exportImportWithoutRunIdIsPairedByTime() {
+        night(NIGHT1, "101", "aaa11111", 1400.0, "0.92");
+        List<SlackRawMessage> history = new java.util.ArrayList<>(nightPosts(NIGHT1, "101", "aaa11111"));
+        history.set(2, post(ts(NIGHT1 + 2700), NightlyFixtures.exportImportText("101", "aaa11111", 26, 35, "idx10k")
+                .replaceFirst("run: <[^>]*>\n", ""), 0));
+        when(slack.getChannelHistory(eq(CH), any())).thenReturn(history);
+
+        // 짝을 지었으니 한 번만 센다
+        assertThat(collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW)).singleElement()
+                .satisfies(r -> assertThat(r.exportImport().exportSec()).isEqualTo(26.0));
+    }
+
+    @Test
+    void exportImportOfAnotherRunIsNeverPairedWithAReport() {
+        // 이 run 의 export/import 글은 없고, 창 안에는 run id 가 다른 글만 있다
+        night(NIGHT1, "101", "aaa11111", 1400.0, "0.92");
+        List<SlackRawMessage> history = new java.util.ArrayList<>(nightPosts(NIGHT1, "101", "aaa11111"));
+        history.set(2, post(ts(NIGHT1 - 600), NightlyFixtures.exportImportText("555", "ccc33333", 99, 99, "other"), 0));
+        when(slack.getChannelHistory(eq(CH), any())).thenReturn(history);
+
+        List<NightlyRun> runs = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW);
+
+        assertThat(runs).extracting(NightlyRun::commit).containsExactly("ccc33333", "aaa11111");
+        assertThat(runs.get(1).exportImport()).isNull();
+        assertThat(runs.get(1).bench()).hasSize(1);
     }
 
     @Test
@@ -172,9 +226,15 @@ class NightlyCollectorTest {
         history.add(post(ts(NIGHT1 + 2900), NightlyFixtures.exportImportText("555", "ccc33333", 99, 99, "other"), 0));
         when(slack.getChannelHistory(eq(CH), any())).thenReturn(history);
 
-        NightlyRun run = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW).get(0);
+        List<NightlyRun> runs = collector.collect(CH, List.of(BOT), Instant.EPOCH, WINDOW);
 
+        NightlyRun run = runs.stream().filter(NightlyRun::hasReport).findFirst().orElseThrow();
         assertThat(run.exportImport().exportSec()).isEqualTo(26.0);
+        assertThat(run.bench()).hasSize(1);
+        // 다른 run 의 글은 그 자체로 한 run 이고, 앞 run 의 벤치마크를 가져가지 않는다
+        assertThat(runs).hasSize(2);
+        assertThat(runs.get(0).commit()).isEqualTo("ccc33333");
+        assertThat(runs.get(0).bench()).isEmpty();
     }
 
     @Test

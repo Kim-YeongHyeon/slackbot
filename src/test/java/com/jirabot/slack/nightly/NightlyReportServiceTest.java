@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +53,7 @@ class NightlyReportServiceTest {
         analyzer = mock(NightlyTrendAnalyzer.class);
         slack = mock(SlackNotifier.class);
         when(slack.getPermalink(anyString(), anyString())).thenReturn(Optional.of("https://example.invalid/p/1"));
+        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(true);
     }
 
     private void twoNights(double qpsToday) {
@@ -62,18 +64,48 @@ class NightlyReportServiceTest {
     }
 
     @Test
-    void postsHeaderAndModelTextToChannel() {
+    void postsHeaderSummaryAndTablesToChannel() {
         twoNights(800);
         when(analyzer.write(any())).thenReturn(Optional.of("QPS 가 크게 줄었어요."));
 
-        String text = service().runNow(null);
+        NightlyReportService.Report report = service().runNow(null);
 
-        assertThat(text).startsWith(":chart_with_upwards_trend: *envector nightly 추이 — 12/23(수)*\n");
-        assertThat(text).contains("nightly 2회").contains("10000 vectors, 512D")
+        assertThat(report.text()).startsWith(":chart_with_upwards_trend: *envector nightly 추이 — 12/23(수)*\n");
+        assertThat(report.text()).contains("nightly 2회").contains("10000 vectors, 512D")
                 .contains("<https://example.invalid/p/1|지난밤 resource report>")
-                .contains("commit `bbb22222`").endsWith("\nQPS 가 크게 줄었어요.");
-        verify(slack).postMessage("CTEST", text);
+                .contains("commit `bbb22222`").contains("\nQPS 가 크게 줄었어요.\n")
+                .contains("• [속도] 벤치마크 k3s-client · FLAT · 10000 vectors, 512D · QPS: 800")
+                .doesNotContain(":warning:");
+        assertThat(report.blocks()).contains("\"type\":\"table\"").contains("QPS 가 크게 줄었어요.")
+                .contains("🔴 800 (-20.0%)");
+        verify(slack).postBlocks("CTEST", report.text(), report.blocks());
+        verify(slack, never()).postMessage(anyString(), anyString());
         verify(slack, never()).sendDirectMessage(anyString(), anyString());
+    }
+
+    @Test
+    void rejectedBlocksFallBackToText() {
+        twoNights(800);
+        when(analyzer.write(any())).thenReturn(Optional.of("QPS 가 크게 줄었어요."));
+        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(false);
+
+        NightlyReportService.Report report = service().runNow(null);
+
+        verify(slack).postMessage("CTEST", report.text());
+    }
+
+    @Test
+    void nightWithoutResourceReportStillGetsSpeedTable() {
+        when(collector.collect(any(), any(), any(), any())).thenReturn(List.of(
+                run(LAST_NIGHT.minus(Duration.ofDays(1)), "aaa11111", List.of(bench(1000, 0.05)), null, Map.of()),
+                run(LAST_NIGHT, "bbb22222", List.of(bench(800, 0.05)), null, Map.of())));
+        when(analyzer.write(any())).thenReturn(Optional.of("QPS 가 크게 줄었어요."));
+
+        NightlyReportService.Report report = service().runNow(null);
+
+        assertThat(report.text()).contains("|지난밤 export/import 글>").contains("nightly 2회")
+                .contains(":warning: 지난밤 자원 기록이 없어서 메모리·CPU 표는 빠졌어요.");
+        assertThat(report.blocks()).contains("🔴 800 (-20.0%)").doesNotContain("메모리 peak");
     }
 
     @Test
@@ -87,21 +119,22 @@ class NightlyReportServiceTest {
     }
 
     @Test
-    void modelFailureFallsBackToSignificantChangeList() {
+    void modelFailureKeepsTheTables() {
         twoNights(800);
         when(analyzer.write(any())).thenReturn(Optional.empty());
 
-        String text = service().runNow(null);
+        NightlyReportService.Report report = service().runNow(null);
 
-        assertThat(text).contains("AI 요약을 만들지 못해")
+        assertThat(report.text()).contains(NightlyReportService.NO_SUMMARY)
                 .contains("• [속도] 벤치마크 k3s-client · FLAT · 10000 vectors, 512D · QPS: 800");
+        assertThat(report.blocks()).contains(NightlyReportService.NO_SUMMARY).contains("🔴 800 (-20.0%)");
     }
 
     @Test
-    void modelFailureWithoutBigChangesSaysSo() {
+    void textSaysWhenNothingPassedTheThreshold() {
         twoNights(1000);
         when(analyzer.write(any())).thenReturn(Optional.empty());
-        assertThat(service().runNow(null)).contains("기준을 넘은 변화가 없어요.");
+        assertThat(service().runNow(null).text()).contains("기준을 넘은 변화가 없어요.");
     }
 
     @Test
@@ -109,24 +142,25 @@ class NightlyReportServiceTest {
         when(collector.collect(any(), any(), any(), any())).thenReturn(List.of(
                 run(NOW.minus(Duration.ofHours(30)), "aaa11111", List.of(bench(1000, 0.05)), null, resources(1, 1))));
 
-        String text = service().runNow(null);
+        NightlyReportService.Report report = service().runNow(null);
 
-        assertThat(text).startsWith(":warning: 지난밤 nightly resource report 가 없어요 (마지막: 12/22 03:00)");
+        assertThat(report.text()).startsWith(":warning: 지난밤 nightly 결과가 없어요 (마지막: 12/22 03:00)");
         verifyNoInteractions(analyzer);
-        verify(slack).postMessage("CTEST", text);
+        verify(slack).postMessage("CTEST", report.text());
+        verify(slack, never()).postBlocks(anyString(), anyString(), anyString());
     }
 
     @Test
     void noReportsAtAllBecomesWarning() {
         when(collector.collect(any(), any(), any(), any())).thenReturn(List.of());
-        assertThat(service().runNow(null)).contains("지난 7일 동안 읽을 수 있는 nightly resource report 가 없어요");
+        assertThat(service().runNow(null).text()).contains("지난 7일 동안 읽을 수 있는 nightly 결과가 없어요");
         verifyNoInteractions(analyzer);
     }
 
     @Test
     void slackReadFailureIsReportedNotSwallowed() {
         when(collector.collect(any(), any(), any(), any())).thenThrow(new IllegalStateException("Slack down"));
-        String text = service().runNow(null);
+        String text = service().runNow(null).text();
         assertThat(text).isEqualTo(":warning: nightly 추이 리포트를 만들지 못했어요: Slack down");
         verify(slack).postMessage("CTEST", text);
     }
@@ -136,9 +170,22 @@ class NightlyReportServiceTest {
         twoNights(1000);
         when(analyzer.write(any())).thenReturn(Optional.of("큰 변화 없어요."));
 
-        String text = service().runNow("UTESTER1");
+        NightlyReportService.Report report = service().runNow("UTESTER1");
 
-        verify(slack).sendDirectMessage("UTESTER1", text);
+        verify(slack).postBlocks("UTESTER1", report.text(), report.blocks());
+        verify(slack, never()).postBlocks(eq("CTEST"), anyString(), anyString());
+        verify(slack, never()).postMessage(anyString(), anyString());
+    }
+
+    @Test
+    void rejectedDryRunFallsBackToTheSameDm() {
+        twoNights(1000);
+        when(analyzer.write(any())).thenReturn(Optional.of("큰 변화 없어요."));
+        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(false);
+
+        NightlyReportService.Report report = service().runNow("UTESTER1");
+
+        verify(slack).sendDirectMessage("UTESTER1", report.text());
         verify(slack, never()).postMessage(anyString(), anyString());
     }
 
@@ -151,10 +198,10 @@ class NightlyReportServiceTest {
         svc.submit(null);
         assertThatThrownBy(() -> svc.submit(null)).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("이미 만드는 중");
-        verify(slack, never()).postMessage(anyString(), anyString());
+        verify(slack, never()).postBlocks(anyString(), anyString(), anyString());
 
         queued.remove(0).run();
-        verify(slack).postMessage(eq("CTEST"), anyString());
+        verify(slack).postBlocks(eq("CTEST"), anyString(), anyString());
         svc.submit(null);  // 끝났으니 다시 받는다
         assertThat(queued).hasSize(1);
     }

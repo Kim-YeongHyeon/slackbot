@@ -134,5 +134,18 @@ class NightlyTrendAnalyzerTest {
                 List.of(run(D0, "aaa11111", List.of(bench(1000, 0.05)), null, Map.of())), Thresholds.defaults());
         String input = NightlyTrendAnalyzer.buildInput(single, Thresholds.defaults());
         assertThat(input).contains("비교한 이전 nightly: 없음").contains("[기준을 넘은 변화]").contains("- 없음");
+        assertThat(input).contains("자원 사용량(CPU·메모리): 지난밤 기록 없음");
+    }
+
+    @Test
+    void inputSaysWhenOnlyResourcesHaveNoEarlierRecord() {
+        NightlyTrend.Result r = NightlyTrend.analyze(List.of(
+                run(D0, "aaa11111", List.of(bench(1000, 0.05)), null, Map.of()),
+                run(D0.plusSeconds(86_400), "bbb22222", List.of(bench(800, 0.05)), null, resources(1.3, 1000))),
+                Thresholds.defaults());
+        assertThat(NightlyTrendAnalyzer.buildInput(r, Thresholds.defaults()))
+                .contains("자원 사용량(CPU·메모리): 비교할 이전 기록 없음");
+        // 이전 자원 기록이 있으면 그 줄은 없다
+        assertThat(NightlyTrendAnalyzer.buildInput(result(), Thresholds.defaults())).doesNotContain("자원 사용량(");
     }
 }

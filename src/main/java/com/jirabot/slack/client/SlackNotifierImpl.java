@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -33,17 +34,23 @@ public class SlackNotifierImpl implements SlackNotifier {
     // reactions:write 권한이 없을 때 경고를 한 번만 남긴다 (리액션은 부가 기능이라 실패해도 진행).
     private final AtomicBoolean reactionScopeWarned = new AtomicBoolean(false);
 
+    // STUDY: 생성자가 둘이면 스프링이 어느 쪽을 쓸지 @Autowired 로 정해 준다. 다른 하나는 테스트가 가짜 서버를 넣는 용도.
+    @Autowired
     public SlackNotifierImpl(@Value("${slack.bot-token:}") String botToken) {
-        this.objectMapper = new ObjectMapper();
         // STUDY: WebClient를 빈으로 분리하지 않고 로컬 생성 — Slack API 호출은 이 클래스만 사용.
-        this.slackWebClient = WebClient.builder()
+        this(WebClient.builder()
                 .baseUrl("https://slack.com/api")
                 .defaultHeader("Authorization", "Bearer " + botToken)
                 .defaultHeader("Content-Type", "application/json; charset=utf-8")
                 // STUDY: WebClient 는 응답 본문을 기본 256KB 까지만 메모리에 모은다. 블록이 든 conversations.history
                 //        한 페이지(200건)는 이를 넘어 DataBufferLimitException 이 났다 (실측 2026-12-22, v0.0.110).
                 .codecs(c -> c.defaultCodecs().maxInMemorySize(MAX_RESPONSE_BYTES))
-                .build();
+                .build());
+    }
+
+    SlackNotifierImpl(WebClient slackWebClient) {
+        this.objectMapper = new ObjectMapper();
+        this.slackWebClient = slackWebClient;
     }
 
     static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -149,6 +156,25 @@ public class SlackNotifierImpl implements SlackNotifier {
             log.debug("Slack block message sent channel={} threadTs={} response={}", channel, threadTs, response);
         } catch (Exception e) {
             log.warn("Failed to send Slack block message: {}", e.toString());
+        }
+    }
+
+    @Override
+    public boolean postBlocks(String channel, String text, String blocksJson) {
+        try {
+            JsonNode node = callApi("/chat.postMessage", Map.of(
+                    "channel", channel, "text", text, "blocks", objectMapper.readTree(blocksJson),
+                    "unfurl_links", false, "unfurl_media", false));
+            if (!node.path("ok").asBoolean(false)) {
+                // STUDY: 블록 형식 오류는 error=invalid_blocks 이고, 어느 블록이 왜 틀렸는지는 response_metadata 에 있다.
+                log.warn("Slack block message rejected channel={} error={} detail={}", channel,
+                        node.path("error").asText(), node.path("response_metadata").path("messages"));
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            log.warn("Failed to send Slack block message: {}", e.toString());
+            return false;
         }
     }
 

@@ -120,6 +120,16 @@ class NightlyTrendTest {
     }
 
     @Test
+    void loadDurThatIsAlwaysZeroIsLeftOutButZeroQpsIsNot() {
+        // 적재 단계가 없는 벤치마크는 load_dur 가 늘 0. QPS 0 은 진짜 장애일 수 있으니 숨기지 않는다.
+        BenchRow noLoad = new BenchRow("k3s-kms", "FLAT", "10000 vectors, 512D", 0.0, 0.0, 0.05, 0.05, 0.99);
+        NightlyTrend.Result r = NightlyTrend.analyze(List.of(
+                run(day(0), "c1", List.of(noLoad), null, Map.of()),
+                run(day(1), "c1", List.of(noLoad), null, Map.of())), T);
+        assertThat(r.changes()).extracting(c -> c.series().metric()).contains("QPS").doesNotContain("load_dur");
+    }
+
+    @Test
     void differentDatasetIsNotCompared() {
         BenchRow big = new BenchRow("k3s-client", "FLAT", "1000000 vectors, 512D", 3900.0, 30.0, 0.3, 0.28, 0.99);
         List<NightlyRun> runs = List.of(

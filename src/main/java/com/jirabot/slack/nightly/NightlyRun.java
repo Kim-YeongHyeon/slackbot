@@ -5,10 +5,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
-// STUDY: 하룻밤 nightly 한 번의 파싱 결과 (v0.0.110). resource report 글 하나를 기준으로 같은 밤의
+// STUDY: 하룻밤 nightly 한 번의 파싱 결과 (v0.0.110). 그 run 의 마지막 글을 기준으로 같은 밤의
 //        벤치마크·export/import 결과를 묶는다. 값이 없으면(표의 "-", 글 없음) null 이다.
 public record NightlyRun(
-        String reportTs,
+        // 이 run 을 대표하는 글: resource report, 그 글이 없으면 export/import (v0.0.111)
+        String postTs,
+        boolean hasReport,
         Instant at,
         String runUrl,
         String commit,

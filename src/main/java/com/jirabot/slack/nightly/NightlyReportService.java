@@ -30,9 +30,10 @@ public class NightlyReportService {
     private static final Logger log = LoggerFactory.getLogger(NightlyReportService.class);
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter TITLE_DATE = DateTimeFormatter.ofPattern("M/d(E)", Locale.KOREAN);
-    // 이보다 오래된 resource report 는 "지난밤 것"이 아니다 (09:00 실행 기준 전날 09:00 이후)
+    // 이보다 오래된 nightly 는 "지난밤 것"이 아니다 (09:00 실행 기준 전날 09:00 이후)
     static final Duration FRESH = Duration.ofHours(24);
-    static final int MAX_FALLBACK_LINES = 15;
+    static final int MAX_CHANGE_LINES = 15;
+    static final String NO_SUMMARY = "_(AI 요약을 만들지 못했어요)_";
 
     private final NightlyReportProperties props;
     private final NightlyCollector collector;
@@ -107,34 +108,44 @@ public class NightlyReportService {
         }
     }
 
-    // 만들고 보낸 본문을 돌려준다 (테스트용). 어떤 실패든 한 줄 경고로 바꿔 보낸다 — 아침에 아무 글도 없으면
-    // 리포트가 꺼진 건지 nightly 가 안 돈 건지 구분할 수 없다.
-    String runNow(String dryRunUser) {
-        String text;
-        try {
-            text = buildReport(Instant.now(clock));
-        } catch (RuntimeException e) {
-            log.error("nightly-report failed", e);
-            text = ":warning: nightly 추이 리포트를 만들지 못했어요: " + e.getMessage();
+    // text 는 알림 미리보기이자 Slack 이 블록을 거절했을 때 대신 올릴 글이다. blocks 가 null 이면 text 만 보낸다.
+    record Report(String text, String blocks) {
+        static Report textOnly(String text) {
+            return new Report(text, null);
         }
-        deliver(dryRunUser, text);
-        return text;
     }
 
-    String buildReport(Instant now) {
+    // 만들고 보낸 리포트를 돌려준다 (테스트용). 어떤 실패든 한 줄 경고로 바꿔 보낸다 — 아침에 아무 글도 없으면
+    // 리포트가 꺼진 건지 nightly 가 안 돈 건지 구분할 수 없다.
+    Report runNow(String dryRunUser) {
+        Report report;
+        try {
+            report = buildReport(Instant.now(clock));
+        } catch (RuntimeException e) {
+            log.error("nightly-report failed", e);
+            report = Report.textOnly(":warning: nightly 추이 리포트를 만들지 못했어요: " + e.getMessage());
+        }
+        deliver(dryRunUser, report);
+        return report;
+    }
+
+    Report buildReport(Instant now) {
         List<NightlyRun> runs = collector.collect(props.channel(), props.alertBotIds(),
                 now.minus(Duration.ofDays(props.lookbackDays())), Duration.ofHours(props.benchWindowHours()));
         if (runs.isEmpty()) {
-            return ":warning: 지난 " + props.lookbackDays() + "일 동안 읽을 수 있는 nightly resource report 가 없어요.";
+            return Report.textOnly(":warning: 지난 " + props.lookbackDays()
+                    + "일 동안 읽을 수 있는 nightly 결과가 없어요.");
         }
         NightlyRun latest = runs.get(runs.size() - 1);
         if (latest.at().isBefore(now.minus(FRESH))) {
-            return ":warning: 지난밤 nightly resource report 가 없어요 (마지막: "
-                    + NightlyTrendAnalyzer.KST.format(latest.at()) + "). nightly 가 돌았는지 확인해 주세요.";
+            return Report.textOnly(":warning: 지난밤 nightly 결과가 없어요 (마지막: "
+                    + NightlyTrendAnalyzer.KST.format(latest.at()) + "). nightly 가 돌았는지 확인해 주세요.");
         }
         NightlyTrend.Result result = NightlyTrend.analyze(runs, props.thresholds());
-        String body = analyzer.write(result).orElseGet(() -> fallback(result));
-        return header(now, result) + "\n" + body;
+        String header = header(now, result);
+        String summary = analyzer.write(result).orElse(NO_SUMMARY);
+        return new Report(header + "\n" + summary + "\n" + changeList(result),
+                NightlyReportBlocks.build(header, summary, result));
     }
 
     private String header(Instant now, NightlyTrend.Result r) {
@@ -153,40 +164,49 @@ public class NightlyReportService {
                     .append(r.comparable().size() + 1).append("회");
         }
         sb.append(" · ").append(r.condition());
-        slack.getPermalink(props.channel(), latest.reportTs())
-                .ifPresent(url -> sb.append(" · <").append(url).append("|지난밤 resource report>"));
+        String linkLabel = latest.hasReport() ? "지난밤 resource report" : "지난밤 export/import 글";
+        slack.getPermalink(props.channel(), latest.postTs())
+                .ifPresent(url -> sb.append(" · <").append(url).append("|").append(linkLabel).append(">"));
         if (!latest.commit().isEmpty()) {
             sb.append("\ncommit `").append(latest.commit()).append("`");
             if (!latest.versions().isEmpty()) {
                 sb.append(" · ").append(latest.versions());
             }
         }
+        if (latest.resources().isEmpty()) {
+            sb.append("\n:warning: 지난밤 자원 기록이 없어서 메모리·CPU 표는 빠졌어요.");
+        }
         return sb.toString();
     }
 
-    // AI 요약이 실패하면 기준을 넘은 변화만 나열한다.
-    static String fallback(NightlyTrend.Result r) {
-        StringBuilder sb = new StringBuilder("_(AI 요약을 만들지 못해 기준을 넘은 변화만 보여드려요)_\n");
+    // 표 대신 쓰는 글: 기준을 넘은 변화만 나열한다.
+    static String changeList(NightlyTrend.Result r) {
         List<Change> significant = r.significant();
         if (r.comparable().isEmpty()) {
-            return sb.append("비교할 이전 nightly 가 아직 없어요.").toString();
+            return "비교할 이전 nightly 가 아직 없어요.";
         }
         if (significant.isEmpty()) {
-            return sb.append("기준을 넘은 변화가 없어요.").toString();
+            return "기준을 넘은 변화가 없어요.";
         }
-        significant.stream().limit(MAX_FALLBACK_LINES)
+        StringBuilder sb = new StringBuilder();
+        significant.stream().limit(MAX_CHANGE_LINES)
                 .forEach(c -> sb.append("• ").append(NightlyTrendAnalyzer.changeLine(c)).append('\n'));
-        if (significant.size() > MAX_FALLBACK_LINES) {
-            sb.append("… 외 ").append(significant.size() - MAX_FALLBACK_LINES).append("건\n");
+        if (significant.size() > MAX_CHANGE_LINES) {
+            sb.append("… 외 ").append(significant.size() - MAX_CHANGE_LINES).append("건\n");
         }
         return sb.toString().stripTrailing();
     }
 
-    private void deliver(String dryRunUser, String text) {
-        if (dryRunUser != null && !dryRunUser.isBlank()) {
-            slack.sendDirectMessage(dryRunUser, text);
+    private void deliver(String dryRunUser, Report report) {
+        boolean dm = dryRunUser != null && !dryRunUser.isBlank();
+        if (report.blocks() != null
+                && slack.postBlocks(dm ? dryRunUser : props.channel(), report.text(), report.blocks())) {
+            return;
+        }
+        if (dm) {
+            slack.sendDirectMessage(dryRunUser, report.text());
         } else {
-            slack.postMessage(props.channel(), text);
+            slack.postMessage(props.channel(), report.text());
         }
     }
 }

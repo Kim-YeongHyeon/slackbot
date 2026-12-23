@@ -95,7 +95,8 @@ final class NightlyTrend {
             add(out, runs, Area.SPEED, subject, "QPS", true, r -> bench(r, key, BenchRow::qps));
             add(out, runs, Area.SPEED, subject, "latency p95", false, r -> bench(r, key, BenchRow::p95));
             add(out, runs, Area.SPEED, subject, "latency p99", false, r -> bench(r, key, BenchRow::p99));
-            add(out, runs, Area.SPEED, subject, "load_dur", false, r -> bench(r, key, BenchRow::loadDur));
+            // 적재 단계가 없는 벤치마크(kms-decrypt)는 load_dur 가 늘 0 이다 — 지표가 아니므로 뺀다 (v0.0.111).
+            addIf(out, runs, Area.SPEED, subject, "load_dur", r -> bench(r, key, BenchRow::loadDur), Double.MIN_VALUE);
             add(out, runs, Area.QUALITY, subject, "recall", true, r -> bench(r, key, BenchRow::recall));
         }
         if (latest.exportImport() != null) {
@@ -129,7 +130,7 @@ final class NightlyTrend {
         }
     }
 
-    // 자원은 낮을수록 좋다. 모든 값이 floor 미만이면 뺀다.
+    // 낮을수록 좋은 지표용. 모든 값이 floor 미만이면 뺀다.
     private static void addIf(List<Series> out, List<NightlyRun> runs, Area area, String subject, String metric,
                               Function<NightlyRun, Double> value, double floor) {
         List<Point> points = points(runs, value);

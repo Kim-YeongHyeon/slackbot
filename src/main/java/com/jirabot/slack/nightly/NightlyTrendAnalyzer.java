@@ -46,7 +46,7 @@ public class NightlyTrendAnalyzer {
         this.objectMapper = objectMapper;
     }
 
-    /** 리포트 본문(Slack mrkdwn). 실패하면 empty — 호출부가 수치만으로 대체 문구를 만든다. */
+    /** 표 위에 붙일 짧은 요약(Slack mrkdwn). 실패하면 empty — 호출부가 요약 없이 표만 올린다. */
     public Optional<String> write(NightlyTrend.Result result) {
         String stdin = buildInput(result, props.thresholds());
         for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
@@ -144,6 +144,12 @@ public class NightlyTrendAnalyzer {
                 }
                 sb.append('\n');
             }
+        }
+        if (latest.resources().isEmpty()) {
+            sb.append("자원 사용량(CPU·메모리): 지난밤 기록 없음\n");
+        } else if (r.changes().stream().noneMatch(c -> c.baseline() != null
+                && (c.series().area() == Area.CPU || c.series().area() == Area.MEMORY))) {
+            sb.append("자원 사용량(CPU·메모리): 비교할 이전 기록 없음\n");
         }
         if (!r.otherConditions().isEmpty()) {
             sb.append("기간 안의 다른 조건(비교에서 제외): ").append(String.join(", ", r.otherConditions())).append('\n');

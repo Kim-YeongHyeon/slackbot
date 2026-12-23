@@ -92,7 +92,7 @@ final class NightlyFixtures {
 
     static NightlyRun run(Instant at, String commit, List<BenchRow> bench, ExportImport ei,
                           Map<String, List<ResourceRow>> resources) {
-        return new NightlyRun(at.getEpochSecond() + ".000100", at, "https://example.invalid/runs/1", commit,
+        return new NightlyRun(at.getEpochSecond() + ".000100", !resources.isEmpty(), at, "https://example.invalid/runs/1", commit,
                 "sdk " + commit + ", server " + commit, "vdb-k3s: success", List.of(benchText("k3s-client")),
                 bench, ei, resources);
     }
