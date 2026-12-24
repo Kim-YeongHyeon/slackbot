@@ -1,11 +1,11 @@
 ---
 name: artifact-upload
-description: HTML 아티팩트(단일 파일 또는 html+자산 폴더)를 sol dashboard 아티팩트 갤러리에 업로드/수정하고 공유 링크를 받는다. "아티팩트 올려줘", "이 HTML 공유해줘/링크 만들어줘", "아티팩트 수정해줘/교체해줘", "Claude 아티팩트 팀에 공유" 같은 요청에 사용.
+description: HTML·Markdown 아티팩트(단일 파일 또는 본문+자산 폴더)를 sol dashboard 아티팩트 갤러리에 업로드/수정/다운로드하고 공유 링크를 받는다. "아티팩트 올려줘", "이 md 올려줘", "아티팩트 내려받아줘", "이 HTML 공유해줘/링크 만들어줘", "아티팩트 수정해줘/교체해줘", "Claude 아티팩트 팀에 공유" 같은 요청에 사용.
 ---
 
 # sol dashboard 아티팩트 업로드
 
-팀 내부 sol dashboard 에는 HTML 아티팩트 갤러리가 있다. HTML 을 업로드하면
+팀 내부 sol dashboard 에는 아티팩트 갤러리가 있다. HTML 이나 Markdown 을 업로드하면
 `/artifacts/view/{id}/` 링크가 생긴다. **열람에도 로그인이 필요하다** — 관리자가 대시보드
 "회원 관리" 탭에서 만들어 준 본인 계정으로 브라우저 로그인 창에 입력한다. 이 파일 하나로
 충분하다 — 별도 스크립트 없이 아래 curl 패턴을 상황에 맞게 조립해 실행하면 된다.
@@ -34,6 +34,29 @@ curl -s -u "$ARTIFACT_SERVER_AUTH" -X POST "$U/api/artifacts" \
 이름과 함께 확인. 생략하면 "미분류" 로 올라가며, 나중에 대시보드에서 폴더로 옮길 수 있다.
 **올린 사람은 인증한 계정 이름으로 자동 기록된다** (v0.0.83 — `author` 필드는 보내도 무시됨).
 수정(PUT) 시에도 최초 업로더가 유지된다.
+
+## Markdown 올리기 (v0.0.112)
+
+어느 케이스든 `html` 필드 대신 **`markdown`** 필드를 쓰면 된다 (둘 다 보내면 400):
+
+```bash
+curl -s -u "$ARTIFACT_SERVER_AUTH" -X POST "$U/api/artifacts" \
+  -H 'ngrok-skip-browser-warning: 1' \
+  -F "markdown=<notes.md;type=text/plain;charset=utf-8" -F "filename=notes"
+```
+
+제목은 `title` → 문서의 첫 `# 제목` → `filename` 순서. 이미지는 케이스 2 처럼 `assets`/`assetPaths` 로 함께 보내고
+경로는 md 의 `![](images/a.png)` 와 같게 한다. Mermaid 와 `[[위키 링크]]` 는 그림·링크로 바뀌지 않는다.
+
+## 원본 내려받기 (v0.0.112)
+
+```bash
+curl -s -u "$ARTIFACT_SERVER_AUTH" -H 'ngrok-skip-browser-warning: 1' \
+  -o artifact.html "$U/api/artifacts/7/download"
+```
+
+올린 원본이 그대로 온다. 목록(`GET /api/artifacts`)의 `sourceFormat` 이 `md` 면 `.md`, `assetCount` 가 1 이상이면
+`.zip` 으로 저장한다.
 
 ## 케이스 2 — 저장된 웹페이지 (html + 자산 폴더)
 
@@ -112,7 +135,7 @@ curl 로는 다루지 않는다. 리뷰 링크(`{서버}/artifacts/review/{id}`)
 
 | 항목 | 한도 | 초과 시 |
 |---|---|---|
-| HTML | 5MB | 400 + 한글 error 메시지 |
+| HTML·Markdown 본문 | 5MB | 400 + 한글 error 메시지 |
 | 자산 파일당 | 5MB | 400 |
 | 자산 합계 | 25MB | 400 |
 | 자산 개수 | 200개 | 400 |

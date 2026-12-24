@@ -19,15 +19,19 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.WebDataBinder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.InitBinder;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -36,6 +40,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.multipart.support.StringMultipartFileEditor;
 import org.springframework.core.io.ClassPathResource;
 
 // STUDY: HTML 아티팩트 갤러리 (v0.0.71~). 목록/업로드/수정/삭제(/api/artifacts)와
@@ -68,6 +73,21 @@ public class ArtifactController {
     @ExceptionHandler(BadRequest.class)
     ResponseEntity<Object> onBadRequest(BadRequest e) {
         return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+    }
+
+    // 올린 본문 (v0.0.112) — html 과 markdown 중 정확히 하나.
+    record Source(String content, String format) {
+        String documentTitle() {
+            return ArtifactEntity.MARKDOWN.equals(format) ? MarkdownRenderer.firstHeading(content) : htmlTitle(content);
+        }
+    }
+
+    // STUDY: 브라우저는 FormData 의 *글자* 필드에서 줄바꿈을 모두 CRLF 로 바꿔 보낸다(파일 파트는 그대로 둔다).
+    //        내려받은 파일이 올린 원본과 같도록 대시보드는 본문을 파일 파트로 보내고, 여기서 UTF-8 글자로 받는다.
+    //        curl 의 `-F "html=<파일"` 처럼 글자 필드로 오는 요청도 그대로 동작한다.
+    @InitBinder
+    void acceptFilePartAsText(WebDataBinder binder) {
+        binder.registerCustomEditor(String.class, new StringMultipartFileEditor("UTF-8"));
     }
 
     private final ArtifactRepository repository;
@@ -104,16 +124,16 @@ public class ArtifactController {
     // 붙여넣기 모드/기존 클라이언트용 JSON 업로드 (자산 없음). consumes 명시로 멀티파트 핸들러와 분기.
     @PostMapping(value = "/api/artifacts", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Object> create(@RequestBody Map<String, String> body, Authentication auth) {
-        String html = requireValidHtml(body.get("html"));
-        String title = resolveTitle(body.get("title"), html, body.get("filename"), DEFAULT_TITLE);
+        Source source = requireSource(body.get("html"), body.get("markdown"));
+        String title = resolveTitle(body.get("title"), source, body.get("filename"), DEFAULT_TITLE);
         String author = uploaderName(auth);
         Long folderId = resolveFolderId(body.get("folderId"));
 
-        ArtifactEntity entity = new ArtifactEntity(title, author, html);
+        ArtifactEntity entity = new ArtifactEntity(title, author, source.content(), source.format());
         entity.setFolderId(folderId);
         ArtifactEntity saved = repository.save(entity);
-        log.info("Artifact created id={} title='{}' size={}B author={}", saved.getId(), title,
-                html.getBytes(StandardCharsets.UTF_8).length, author);
+        log.info("Artifact created id={} title='{}' format={} size={}B author={}", saved.getId(), title,
+                source.format(), source.content().getBytes(StandardCharsets.UTF_8).length, author);
         return ResponseEntity.ok(Map.of("id", saved.getId(), "title", title));
     }
 
@@ -128,23 +148,25 @@ public class ArtifactController {
             @RequestParam(value = "title", required = false) String title,
             @RequestParam(value = "filename", required = false) String filename,
             @RequestParam(value = "html", required = false) String html,
+            @RequestParam(value = "markdown", required = false) String markdown,
             @RequestParam(value = "assets", required = false) List<MultipartFile> assets,
             @RequestParam(value = "assetPaths", required = false) List<String> assetPaths,
             @RequestParam(value = "folderId", required = false) String folderIdParam,
             Authentication auth) throws IOException {
-        String validHtml = requireValidHtml(html);
+        Source source = requireSource(html, markdown);
         List<MultipartFile> files = assets == null ? List.of() : assets;
         List<String> normalized = validateAssets(files, assetPaths == null ? List.of() : assetPaths);
         Long folderId = resolveFolderId(folderIdParam);
 
-        String resolvedTitle = resolveTitle(title, validHtml, filename, DEFAULT_TITLE);
-        ArtifactEntity entity = new ArtifactEntity(resolvedTitle, uploaderName(auth), validHtml);
+        String resolvedTitle = resolveTitle(title, source, filename, DEFAULT_TITLE);
+        ArtifactEntity entity = new ArtifactEntity(resolvedTitle, uploaderName(auth),
+                source.content(), source.format());
         entity.setFolderId(folderId);
         ArtifactEntity saved = repository.save(entity);
         assetRepository.saveAll(toAssetEntities(saved.getId(), files, normalized));
 
-        log.info("Artifact created id={} title='{}' htmlSize={}B assets={}",
-                saved.getId(), resolvedTitle, validHtml.getBytes(StandardCharsets.UTF_8).length, files.size());
+        log.info("Artifact created id={} title='{}' format={} size={}B assets={}", saved.getId(), resolvedTitle,
+                source.format(), source.content().getBytes(StandardCharsets.UTF_8).length, files.size());
         return ResponseEntity.ok(Map.of("id", saved.getId(), "title", resolvedTitle,
                 "assetCount", files.size()));
     }
@@ -157,8 +179,8 @@ public class ArtifactController {
                                          Authentication auth) {
         return repository.findById(id)
                 .<ResponseEntity<Object>>map(artifact -> {
-                    String html = requireValidHtml(body.get("html"));
-                    applyUpdate(artifact, body.get("title"), body.get("filename"), uploaderName(auth), html);
+                    Source source = requireSource(body.get("html"), body.get("markdown"));
+                    applyUpdate(artifact, body.get("title"), body.get("filename"), uploaderName(auth), source);
                     assetRepository.deleteByArtifactId(id);
                     log.info("Artifact updated id={} title='{}' assets=0", id, artifact.getTitle());
                     return ResponseEntity.ok(Map.of("id", id, "title", artifact.getTitle(), "assetCount", 0));
@@ -173,6 +195,7 @@ public class ArtifactController {
             @RequestParam(value = "title", required = false) String title,
             @RequestParam(value = "filename", required = false) String filename,
             @RequestParam(value = "html", required = false) String html,
+            @RequestParam(value = "markdown", required = false) String markdown,
             @RequestParam(value = "assets", required = false) List<MultipartFile> assets,
             @RequestParam(value = "assetPaths", required = false) List<String> assetPaths,
             Authentication auth) throws IOException {
@@ -180,11 +203,11 @@ public class ArtifactController {
         if (artifact == null) {
             return ResponseEntity.notFound().build();
         }
-        String validHtml = requireValidHtml(html);
+        Source source = requireSource(html, markdown);
         List<MultipartFile> files = assets == null ? List.of() : assets;
         List<String> normalized = validateAssets(files, assetPaths == null ? List.of() : assetPaths);
 
-        applyUpdate(artifact, title, filename, uploaderName(auth), validHtml);
+        applyUpdate(artifact, title, filename, uploaderName(auth), source);
         assetRepository.deleteByArtifactId(id); // 벌크 삭제 — saveAll 보다 먼저 실행됨 (repo STUDY 참고)
         assetRepository.saveAll(toAssetEntities(id, files, normalized));
 
@@ -234,6 +257,25 @@ public class ArtifactController {
         return ResponseEntity.ok(Map.of("deleted", id));
     }
 
+    // 다운로드 (v0.0.112) — 올린 원본 그대로(댓글 에이전트 없음). 자산이 있으면 zip.
+    // 첨부로 보내지만, 첨부 지시가 무시되더라도 대시보드 origin 에서 스크립트가 돌지 않게 sandbox 를 함께 건다.
+    @GetMapping("/api/artifacts/{id}/download")
+    public ResponseEntity<byte[]> download(@PathVariable long id) throws IOException {
+        ArtifactEntity artifact = repository.findById(id).orElse(null);
+        if (artifact == null) {
+            return ResponseEntity.notFound().build();
+        }
+        ArtifactDownload file = ArtifactDownload.of(id, artifact, assetRepository.findByArtifactIdOrderByPath(id));
+        return ResponseEntity.ok()
+                // STUDY: ContentDisposition — 한글 이름은 filename*=UTF-8''… (RFC 5987) 로 인코딩해야 깨지지 않는다.
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(file.filename(), StandardCharsets.UTF_8).build().toString())
+                .header("Content-Security-Policy", "sandbox")
+                .header("X-Content-Type-Options", "nosniff")
+                .contentType(MediaType.parseMediaType(file.contentType()))
+                .body(file.body());
+    }
+
     // The parent page fetches this document with the ngrok bypass header before placing it in
     // a sandboxed srcdoc frame. Stored assets must be embedded too: Safari may omit the
     // ngrok warning cookie from opaque-origin iframe subresource requests.
@@ -245,7 +287,7 @@ public class ArtifactController {
                         .header("X-Content-Type-Options", "nosniff")
                         .header("X-Sol-Artifact", "embedded")
                         .contentType(new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8))
-                        .body(ArtifactEmbedder.inline(id, injectAgent(artifact.getHtml(), agentJs, id),
+                        .body(ArtifactEmbedder.inline(id, injectAgent(displayHtml(artifact), agentJs, id),
                                 path -> assetRepository.findByArtifactIdAndPath(id, path))))
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
@@ -280,7 +322,7 @@ public class ArtifactController {
                             .header("X-Content-Type-Options", "nosniff")
                             .header("X-Frame-Options", "SAMEORIGIN")
                             .contentType(new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8))
-                            .body(injectAgent(a.getHtml(), agentJs, id)))
+                            .body(injectAgent(displayHtml(a), agentJs, id)))
                     .orElseGet(() -> ResponseEntity.status(404)
                             .contentType(new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8))
                             .body("<html><body style='font-family:sans-serif'>"
@@ -348,6 +390,12 @@ public class ArtifactController {
 
     // ===== 공용 검증/조립 =====
 
+    // 화면에 보여 줄 HTML — Markdown 이면 변환하고, HTML 이면 원본 그대로 (v0.0.112)
+    private static String displayHtml(ArtifactEntity artifact) {
+        return artifact.isMarkdown()
+                ? MarkdownRenderer.toDocument(artifact.getHtml(), artifact.getTitle()) : artifact.getHtml();
+    }
+
     // 업로드 시 선택 폴더 (v0.0.86). 비었으면 미분류(null), 숫자가 아니거나 없는 폴더면 400.
     private Long resolveFolderId(String raw) {
         if (raw == null || raw.isBlank()) {
@@ -371,26 +419,32 @@ public class ArtifactController {
         return trimTo(userDetailsService.displayNameOf(auth), 100);
     }
 
-    // 수정 공통: 제목은 명시 → <title> → 파일명 → "기존 제목 유지".
+    // 수정 공통: 제목은 명시 → 문서 제목(<title> / 첫 # 제목) → 파일명 → "기존 제목 유지".
     // 올린 사람은 최초 업로더를 유지한다 — 비어 있을 때만(옛 데이터) 수정한 사람으로 채운다.
     private static void applyUpdate(ArtifactEntity artifact, String title, String filename,
-                                    String editorName, String html) {
-        String newTitle = resolveTitle(title, html, filename, artifact.getTitle());
+                                    String editorName, Source source) {
+        String newTitle = resolveTitle(title, source, filename, artifact.getTitle());
         String newAuthor = (artifact.getAuthor() == null || artifact.getAuthor().isBlank())
                 ? editorName : artifact.getAuthor();
-        artifact.update(newTitle, newAuthor, html);
+        artifact.update(newTitle, newAuthor, source.content(), source.format());
     }
 
-    private static String requireValidHtml(String html) {
-        if (html == null || html.isBlank()) {
-            throw new BadRequest("html 내용이 비어 있습니다.");
+    private static Source requireSource(String html, String markdown) {
+        boolean hasHtml = html != null && !html.isBlank();
+        boolean hasMarkdown = markdown != null && !markdown.isBlank();
+        if (hasHtml && hasMarkdown) {
+            throw new BadRequest("html 과 markdown 중 하나만 보내 주세요.");
         }
-        int bytes = html.getBytes(StandardCharsets.UTF_8).length;
+        if (!hasHtml && !hasMarkdown) {
+            throw new BadRequest("html 또는 markdown 내용이 비어 있습니다.");
+        }
+        String content = hasHtml ? html : markdown;
+        int bytes = content.getBytes(StandardCharsets.UTF_8).length;
         if (bytes > MAX_HTML_BYTES) {
-            throw new BadRequest(String.format("HTML이 너무 큽니다 (%.1fMB > 5MB 제한).",
-                    bytes / 1024.0 / 1024.0));
+            throw new BadRequest(String.format("%s이 너무 큽니다 (%.1fMB > 5MB 제한).",
+                    hasHtml ? "HTML" : "Markdown", bytes / 1024.0 / 1024.0));
         }
-        return html;
+        return new Source(content, hasHtml ? ArtifactEntity.HTML : ArtifactEntity.MARKDOWN);
     }
 
     // 개수/크기/경로 검증 후 정규화된 경로 목록 반환. 실패 시 BadRequest.
@@ -469,18 +523,20 @@ public class ArtifactController {
         return p;
     }
 
-    // 제목 결정: 명시 제목 → HTML <title> → 파일명 → fallback (생성: 기본 문구, 수정: 기존 제목)
-    static String resolveTitle(String explicit, String html, String filename, String fallback) {
+    // 제목 결정: 명시 제목 → 문서 제목(HTML <title> / md 첫 # 제목) → 파일명 → fallback (생성: 기본 문구, 수정: 기존 제목)
+    static String resolveTitle(String explicit, Source source, String filename, String fallback) {
         String t = trimTo(explicit, MAX_TITLE);
         if (t != null && !t.isBlank()) return t;
-        Matcher m = HTML_TITLE.matcher(html);
-        if (m.find()) {
-            String fromTag = m.group(1).strip();
-            if (!fromTag.isBlank()) return trimTo(fromTag, MAX_TITLE);
-        }
+        String fromDocument = trimTo(source.documentTitle(), MAX_TITLE);
+        if (fromDocument != null && !fromDocument.isBlank()) return fromDocument;
         String f = trimTo(filename, MAX_TITLE);
         if (f != null && !f.isBlank()) return f;
         return fallback;
+    }
+
+    private static String htmlTitle(String html) {
+        Matcher m = HTML_TITLE.matcher(html);
+        return m.find() ? m.group(1) : null;
     }
 
     private static String trimTo(String s, int max) {

@@ -67,6 +67,8 @@
   });
   // 상단 "원본 보기" — 댓글 UI 없는 순수 뷰어(새 탭). 리뷰가 기본 진입점 (v0.0.76).
   document.getElementById('btn-raw-view').href = '/artifacts/view/' + id + '/';
+  // 올린 원본 내려받기 (v0.0.112)
+  document.getElementById('btn-download').href = '/api/artifacts/' + id + '/download';
 
   function sendToFrame(type, extra) {
     if (!frame.contentWindow) return;

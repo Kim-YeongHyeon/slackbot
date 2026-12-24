@@ -632,7 +632,7 @@ function renderArtifacts() {
   if (!list.length) {
     grid.innerHTML = artList.length
       ? '<p class="muted">이 폴더는 비어 있습니다. 다른 폴더의 카드를 왼쪽 폴더로 끌어다 놓거나 [📁 이동]으로 옮겨보세요.</p>'
-      : '<p class="muted">아직 아티팩트가 없습니다. 위에서 첫 HTML을 올려보세요.</p>';
+      : '<p class="muted">아직 아티팩트가 없습니다. 위에서 첫 HTML이나 Markdown을 올려보세요.</p>';
     return;
   }
   // 카드는 미리보기·제목·정보만 — 나머지 동작은 ⋯ 메뉴로 (v0.0.87). 댓글은 카드 클릭 → 리뷰 페이지.
@@ -646,7 +646,7 @@ function renderArtifacts() {
           <div class="art-title" title="${esc(a.title)}">${esc(a.title)}</div>
           <button class="art-more" data-more="${a.id}" title="더보기">⋯</button>
         </div>
-        <div class="art-sub muted">${fmtDate(a.createdAt)}${a.author ? ' · ' + esc(a.author) : ''} · ${(a.sizeBytes/1024).toFixed(0)}KB${a.assetCount ? ' · 파일 ' + a.assetCount + '개' : ''}</div>
+        <div class="art-sub muted">${a.sourceFormat === 'md' ? '<span class="art-badge">MD</span> ' : ''}${fmtDate(a.createdAt)}${a.author ? ' · ' + esc(a.author) : ''} · ${(a.sizeBytes/1024).toFixed(0)}KB${a.assetCount ? ' · 파일 ' + a.assetCount + '개' : ''}</div>
       </div>
     </div>`).join('');
   // Loading only visible previews avoids fetching full HTML/assets for every gallery card.
@@ -676,7 +676,7 @@ function renderArtifacts() {
   });
 }
 
-// ⋯ 메뉴 (v0.0.87) — 링크 복사 / 내용 수정 / 폴더 이동 / 삭제. 화면에 하나만 띄우고, 바깥 클릭·Esc 로 닫힌다.
+// ⋯ 메뉴 (v0.0.87) — 링크 복사 / 다운로드(v0.0.112) / 내용 수정 / 폴더 이동 / 삭제. 화면에 하나만 띄우고, 바깥 클릭·Esc 로 닫힌다.
 function closeArtMenu() {
   const m = document.getElementById('art-menu');
   if (m) m.remove();
@@ -695,6 +695,8 @@ function openArtMenu(btn, a) {
   const m = document.createElement('div');
   m.id = 'art-menu'; m.className = 'art-menu'; m.dataset.for = a.id;
   m.innerHTML = `<button class="art-menu-item" data-act="copy">🔗 링크 복사</button>`
+    // download 속성은 일부러 안 쓴다 — 파일명은 서버가 정하고, 실패하면 오류가 파일로 저장되지 않고 화면에 보인다.
+    + `<a class="art-menu-item" data-act="download" href="/api/artifacts/${a.id}/download">⬇ 다운로드</a>`
     + `<button class="art-menu-item" data-act="edit">✏️ 내용 수정</button>`
     + `<div class="art-menu-label">📁 폴더 이동</div>${folderItems}`
     + `<button class="art-menu-item danger" data-act="del">🗑 삭제</button>`;
@@ -713,6 +715,8 @@ function openArtMenu(btn, a) {
       await navigator.clipboard.writeText(location.origin + '/artifacts/review/' + a.id);
       item.textContent = '✅ 복사됨';
       setTimeout(closeArtMenu, 700);
+    } else if (item.dataset.act === 'download') {
+      setTimeout(closeArtMenu, 0);   // 링크 기본 동작(다운로드)이 시작된 뒤에 닫는다
     } else if (item.dataset.act === 'edit') {
       closeArtMenu();
       startArtifactEdit(a.id, a.title);
@@ -739,7 +743,7 @@ function startArtifactEdit(id, title) {
   document.getElementById('btn-art-upload').textContent = `수정하기 (#${id})`;
   document.getElementById('art-edit-cancel').style.display = '';
   document.getElementById('art-msg').textContent =
-    `✏️ "${title}" 수정 중 — 새 HTML(과 폴더)을 선택해 [수정하기]를 누르세요. 링크는 그대로 유지됩니다.`;
+    `✏️ "${title}" 수정 중 — 새 HTML·Markdown 파일(과 폴더)을 선택해 [수정하기]를 누르세요. 링크는 그대로 유지됩니다.`;
   document.querySelector('.art-upload').scrollIntoView({ behavior: 'smooth' });
 }
 function cancelArtifactEdit() {
@@ -750,6 +754,11 @@ function cancelArtifactEdit() {
 }
 document.getElementById('art-edit-cancel').onclick = cancelArtifactEdit;
 
+const ART_DOC_EXT = /\.(html?|md|markdown)$/i;
+const artFormatOf = name => /\.(md|markdown)$/i.test(name) ? 'markdown' : 'html';
+// 붙여넣은 글 — 태그로 시작하거나 <html>·<!doctype> 가 있으면 HTML, 아니면 Markdown (v0.0.112)
+const artPastedFormat = text => /^\s*<|<!doctype\s+html|<html[\s>]/i.test(text) ? 'html' : 'markdown';
+
 async function uploadArtifact() {
   const msg = document.getElementById('art-msg');
   const fileInput = document.getElementById('art-file');
@@ -758,23 +767,33 @@ async function uploadArtifact() {
   // 폴더 파일 목록: [{file, relPath}] — relPath 는 선택한 폴더명이 첫 세그먼트
   // (예: page_files/img.png) 라서 HTML 의 상대 참조와 그대로 일치한다.
   let dirFiles = [...dirInput.files].map(f => ({ file: f, relPath: f.webkitRelativePath || f.name }));
-  let html = '', filename = '';
+  let source = '', format = 'html', filename = '';
   if (pasteArea.style.display !== 'none' && pasteArea.value.trim()) {
-    html = pasteArea.value;
+    source = pasteArea.value;
+    format = artPastedFormat(source);
   } else if (fileInput.files.length) {
     const f = fileInput.files[0];
     if (f.size > 5 * 1024 * 1024) { msg.textContent = '❌ 5MB 제한을 초과했습니다.'; return; }
-    filename = f.name.replace(/\.html?$/i, '');
-    html = await f.text();
+    if (!ART_DOC_EXT.test(f.name)) { msg.textContent = '❌ HTML(.html) 또는 Markdown(.md) 파일만 올릴 수 있습니다.'; return; }
+    filename = f.name.replace(ART_DOC_EXT, '');
+    format = artFormatOf(f.name);
+    source = await f.text();
   } else {
-    // 자동감지: html+_files 를 담은 상위 폴더를 통째로 선택한 경우 —
-    // 루트(2세그먼트)의 .html 을 본문으로 쓰고, 나머지 경로는 폴더명 세그먼트를 벗긴다.
-    const rootHtml = dirFiles.find(d => d.relPath.split('/').length === 2 && /\.html?$/i.test(d.relPath));
-    if (!rootHtml) { msg.textContent = '❌ HTML 파일을 선택하거나 붙여넣어 주세요.'; return; }
-    if (rootHtml.file.size > 5 * 1024 * 1024) { msg.textContent = '❌ HTML이 5MB 제한을 초과했습니다.'; return; }
-    filename = rootHtml.file.name.replace(/\.html?$/i, '');
-    html = await rootHtml.file.text();
-    dirFiles = dirFiles.filter(d => d !== rootHtml)
+    // 자동감지: 본문과 자산을 담은 상위 폴더를 통째로 선택한 경우 —
+    // 루트(2세그먼트)의 .html(없으면 .md)을 본문으로 쓰고, 나머지 경로는 폴더명 세그먼트를 벗긴다.
+    const roots = dirFiles.filter(d => d.relPath.split('/').length === 2 && ART_DOC_EXT.test(d.relPath));
+    const rootMds = roots.filter(d => artFormatOf(d.relPath) === 'markdown');
+    const rootDoc = roots.find(d => artFormatOf(d.relPath) === 'html') || rootMds[0];
+    if (!rootDoc) { msg.textContent = '❌ HTML·Markdown 파일을 선택하거나 붙여넣어 주세요.'; return; }
+    if (rootDoc === rootMds[0] && rootMds.length > 1) {
+      msg.textContent = `❌ 폴더에 md 파일이 ${rootMds.length}개 있습니다. 본문으로 쓸 md를 파일 선택에서 직접 골라 주세요.`;
+      return;
+    }
+    if (rootDoc.file.size > 5 * 1024 * 1024) { msg.textContent = '❌ 본문 파일이 5MB 제한을 초과했습니다.'; return; }
+    filename = rootDoc.file.name.replace(ART_DOC_EXT, '');
+    format = artFormatOf(rootDoc.file.name);
+    source = await rootDoc.file.text();
+    dirFiles = dirFiles.filter(d => d !== rootDoc)
       .map(d => ({ file: d.file, relPath: d.relPath.split('/').slice(1).join('/') }));
   }
   // 서버 제한(파일 5MB · 합계 25MB · 200개)을 넘기 전에 클라에서 먼저 안내 —
@@ -797,7 +816,9 @@ async function uploadArtifact() {
     if (dirFiles.length) {
       // 경로는 part filename 이 아니라 assetPaths 텍스트 필드로 — 인덱스 정렬 (서버와 계약)
       const fd = new FormData();
-      fd.append('title', title); fd.append('filename', filename); fd.append('html', html);
+      fd.append('title', title); fd.append('filename', filename);
+      // 글자 필드로 보내면 브라우저가 줄바꿈을 CRLF 로 바꾼다 — 원본을 지키려고 파일 파트로 보낸다 (v0.0.112)
+      fd.append(format, new Blob([source], { type: 'text/plain;charset=utf-8' }), 'source');
       if (uploadFolderId && !editingArtifactId) fd.append('folderId', uploadFolderId);
       dirFiles.forEach(d => { fd.append('assets', d.file, d.file.name); fd.append('assetPaths', d.relPath); });
       res = await apiFetch(url, { method, body: fd }); // Content-Type 은 브라우저가 boundary 포함 설정
@@ -805,14 +826,14 @@ async function uploadArtifact() {
       res = await apiFetch(url, {
         method, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(uploadFolderId && !editingArtifactId
-          ? { title, html, filename, folderId: uploadFolderId } : { title, html, filename })
+          ? { title, [format]: source, filename, folderId: uploadFolderId } : { title, [format]: source, filename })
       });
     }
     const body = await res.json();
     if (!res.ok) { msg.textContent = '❌ ' + (body.error || 'HTTP ' + res.status); return; }
     const done = editingArtifactId ? '✅ 수정했습니다 (링크 유지): ' : '✅ 올렸습니다: ';
     if (editingArtifactId) cancelArtifactEdit(); // art-msg 를 지우므로 성공 메시지보다 먼저
-    msg.textContent = done + body.title + (body.assetCount ? ` (파일 ${body.assetCount}개)` : '');
+    msg.textContent = done + body.title + (format === 'markdown' ? ' [Markdown]' : ' [HTML]') + (body.assetCount ? ` (파일 ${body.assetCount}개)` : '');
     document.getElementById('art-title').value = ''; fileInput.value = ''; dirInput.value = ''; pasteArea.value = '';
     loadArtifacts().catch(reportErr);
   } catch (e) { msg.textContent = '❌ 업로드 실패: ' + e.message; }

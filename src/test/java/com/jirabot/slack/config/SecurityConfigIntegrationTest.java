@@ -126,6 +126,7 @@ class SecurityConfigIntegrationTest {
         mockMvc.perform(get("/dashboard/")).andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/dashboard/summary")).andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/artifacts")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/artifacts/1/download")).andExpect(status().isUnauthorized());
         // 뷰어도 로그인 대상 (v0.0.73 — 무인증 링크 공유 중단)
         mockMvc.perform(get("/artifacts/view/1/")).andExpect(status().isUnauthorized());
         // v0.0.75: 인라인 댓글 리뷰 페이지·댓글 API 도 로그인 필수.

@@ -29,6 +29,7 @@ Slack 채널에서 자연어로 메시지를 보내면 AI가 자동 분류하여
 | 리뷰 화면 시리즈 이동 | 리뷰 화면에서 다른 아티팩트 링크(시리즈 목차)를 누르면 그 편의 리뷰 화면으로 넘어가, 댓글이 단 편에서만 보이고 그 편에 저장됨 — v0.0.108 |
 | scrum 변경 리포트 | `@지라 scrum` 은 직전 평일 11:00 ~ 오늘 10:15 에 바뀐 이슈만 사람별로(Jira 변경 기록 기준), 전체 목록은 `@지라 scrum 전체` — v0.0.109 |
 | envector nightly 추이 리포트 | 매일 09:00 #sol-dev-alarm 의 지난 7일 nightly(속도·CPU·메모리)를 같은 데이터셋끼리 비교해, 크게 바뀐 것과 추세를 Opus 5.6(effort medium)이 정리해 같은 채널에 올림 — v0.0.110, 수치는 표로·resource report 가 없는 밤도 비교 — v0.0.111 |
+| 아티팩트 다운로드·Markdown | 올린 원본을 ⋯ 메뉴·리뷰 화면에서 내려받고(자산이 있으면 zip), `.md` 도 올려 문서로 보고 댓글을 달 수 있음 — v0.0.112 |
 | 채널 제한 | 허용된 채널에서만 봇 동작 |
 
 ### 성능/안정성 (v0.0.21)
@@ -189,6 +190,19 @@ sudo docker run --rm -v "$PWD/rag":/rag -w /rag python:3.12-slim \
 설정(`application.yml` 의 `rag.*`): `RAG_ENABLED`(기본 true), `RAG_BASE_URL`, `RAG_TOP_K`(6), `RAG_SEARCH_TIMEOUT_SECONDS`(20), `RAG_ANSWER_TIMEOUT_SECONDS`(90), `RAG_MODEL`(비면 `claude.model`).
 
 다음 단계: 검색 백엔드를 envector 로 바꾸고, 그다음 hybrid 검색을 붙인다(v0.0.101 이후). 지금은 `backend: local`(이 서버 메모리의 벡터)로 찾는다.
+
+### 아티팩트 다운로드 + Markdown 올리기 (v0.0.112)
+
+- **다운로드**: 카드 ⋯ 메뉴와 리뷰 화면의 `⬇ 다운로드` = `GET /api/artifacts/{id}/download` (로그인 필요).
+  올린 원본 그대로 `제목.html` / `제목.md`, 자산 폴더가 있으면 본문과 폴더 구조를 담은 `제목.zip`. 댓글과 댓글 스크립트는 들어가지 않는다.
+- **Markdown**: 파일·폴더·붙여넣기로 `.md` 를 올린다. 표·체크박스·취소선·자동 링크·코드 블록·제목 앵커(`#제목`)를 지원하고,
+  맨 위 frontmatter 는 숨긴다. 제목은 직접 입력 → 첫 `# 제목` → 파일명 순서. 댓글·폴더·제자리 수정은 HTML 과 같다.
+  Mermaid·코드 색칠·Obsidian 문법(`[[링크]]`)은 아직 지원하지 않는다.
+- **API**: POST/PUT `/api/artifacts` 에 `html` 대신 `markdown` 필드(둘 중 정확히 하나, 5MB). 목록의 `sourceFormat` 이 `html`/`md`.
+- **저장**: `artifacts.html` 에는 올린 원문을 두고 형식만 `source_format` 에 적는다(Flyway V12). 화면용 HTML 은 볼 때
+  `MarkdownRenderer`(commonmark-java)가 만든다. 그래서 문서 모양(`markdown-document.css`)을 고치면 이미 올린 md 에도 적용된다.
+- 변환한 문서도 HTML 아티팩트와 같은 CSP `sandbox allow-scripts` 로만 서빙한다.
+- 대시보드는 자산과 함께 올릴 때 본문을 파일 파트로 보낸다. 글자 필드로 보내면 브라우저가 줄바꿈을 CRLF 로 바꿔 원본이 달라진다.
 
 ### envector nightly 추이 리포트 (v0.0.110, 표 v0.0.111)
 

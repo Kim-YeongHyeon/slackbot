@@ -126,6 +126,7 @@ body.embed-mode footer { display: none; }
   box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }
 .art-menu-item { display: block; width: 100%; text-align: left; background: none; border: 0; color: var(--text);
   padding: 7px 10px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+a.art-menu-item { text-decoration: none; box-sizing: border-box; }
 .art-menu-item:hover:not(:disabled) { background: var(--bg); }
 .art-menu-item:disabled { color: var(--muted); cursor: default; }
 .art-menu-item.sub { padding-left: 22px; }
@@ -145,6 +146,7 @@ body.embed-mode footer { display: none; }
 .art-title { font-weight: 700; cursor: pointer; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; }
 .art-title:hover { color: var(--accent); }
+.art-badge { display: inline-block; border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; font-size: 11px; font-weight: 700; }
 .art-sub { font-size: 12px; margin: 4px 0 8px; }
 .art-actions { display: flex; gap: 6px; }
 .art-actions .btn { font-size: 12px; padding: 4px 10px; }

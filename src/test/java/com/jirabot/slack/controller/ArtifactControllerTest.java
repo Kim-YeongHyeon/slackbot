@@ -28,6 +28,7 @@ import com.jirabot.slack.repository.ArtifactAssetRepository;
 import com.jirabot.slack.repository.ArtifactFolderRepository;
 import com.jirabot.slack.repository.ArtifactRepository;
 import com.jirabot.slack.repository.DashboardUserRepository;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -35,6 +36,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -72,6 +74,10 @@ class ArtifactControllerTest {
         return new ArtifactEntity(title, "김영현", html);
     }
 
+    private static ArtifactController.Source html(String content) {
+        return new ArtifactController.Source(content, ArtifactEntity.HTML);
+    }
+
     private ArtifactEntity mockSavedWithId(long id) {
         // 실제 JPA save 는 id 를 채워 반환 — mock 도 id 있는 엔티티를 돌려줘야 한다 (없으면 응답 NPE).
         ArtifactEntity withId = mock(ArtifactEntity.class);
@@ -94,6 +100,7 @@ class ArtifactControllerTest {
             public long getAssetCount() { return 3; }
             public long getOpenCommentCount() { return 4; }
             public Long getFolderId() { return 3L; }
+            public String getSourceFormat() { return "md"; }
         }));
 
         mockMvc.perform(get("/api/artifacts"))
@@ -103,6 +110,7 @@ class ArtifactControllerTest {
                 .andExpect(jsonPath("$[0].assetCount").value(3))
                 .andExpect(jsonPath("$[0].openCommentCount").value(4))
                 .andExpect(jsonPath("$[0].folderId").value(3))
+                .andExpect(jsonPath("$[0].sourceFormat").value("md"))
                 .andExpect(jsonPath("$[0].html").doesNotExist())
                 .andExpect(result -> assertThat(result.getResponse().getContentAsString())
                         .doesNotContain("html"));
@@ -401,16 +409,16 @@ class ArtifactControllerTest {
     void resolveTitle_fallbackChain() {
         String def = ArtifactController.DEFAULT_TITLE;
         // 명시 제목 우선
-        assertThat(ArtifactController.resolveTitle("명시", "<title>태그</title>", "file", def)).isEqualTo("명시");
+        assertThat(ArtifactController.resolveTitle("명시", html("<title>태그</title>"), "file", def)).isEqualTo("명시");
         // 없으면 <title> 태그
-        assertThat(ArtifactController.resolveTitle(null, "<html><title>주간 리포트</title></html>", "f", def))
+        assertThat(ArtifactController.resolveTitle(null, html("<html><title>주간 리포트</title></html>"), "f", def))
                 .isEqualTo("주간 리포트");
-        assertThat(ArtifactController.resolveTitle("", "<TITLE lang=\"ko\">대문자</TITLE>", null, def))
+        assertThat(ArtifactController.resolveTitle("", html("<TITLE lang=\"ko\">대문자</TITLE>"), null, def))
                 .isEqualTo("대문자");
         // 태그도 없으면 파일명 → 최후엔 fallback (생성: 기본 문구 / 수정: 기존 제목)
-        assertThat(ArtifactController.resolveTitle(null, "<html></html>", "report", def)).isEqualTo("report");
-        assertThat(ArtifactController.resolveTitle(null, "<html></html>", null, def)).isEqualTo(def);
-        assertThat(ArtifactController.resolveTitle(null, "<html></html>", null, "기존 제목")).isEqualTo("기존 제목");
+        assertThat(ArtifactController.resolveTitle(null, html("<html></html>"), "report", def)).isEqualTo("report");
+        assertThat(ArtifactController.resolveTitle(null, html("<html></html>"), null, def)).isEqualTo(def);
+        assertThat(ArtifactController.resolveTitle(null, html("<html></html>"), null, "기존 제목")).isEqualTo("기존 제목");
     }
 
     // ===== 제자리 수정 (v0.0.74) =====
@@ -635,5 +643,120 @@ class ArtifactControllerTest {
         int n = 0, i = 0;
         while ((i = haystack.indexOf(needle, i)) >= 0) { n++; i += needle.length(); }
         return n;
+    }
+
+    // ===== Markdown (v0.0.112) =====
+
+    private static ArtifactEntity savedMd(String title, String md) {
+        return new ArtifactEntity(title, "김영현", md, ArtifactEntity.MARKDOWN);
+    }
+
+    @Test
+    void createJson_markdown_storesOriginal_andTitleFromFirstHeading() throws Exception {
+        mockSavedWithId(1L);
+        mockMvc.perform(post("/api/artifacts").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"markdown\":\"intro\\n\\n# 설계 *메모*\\n\",\"filename\":\"note\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("설계 메모"));
+        ArgumentCaptor<ArtifactEntity> cap = ArgumentCaptor.forClass(ArtifactEntity.class);
+        verify(repository).save(cap.capture());
+        assertThat(cap.getValue().getHtml()).isEqualTo("intro\n\n# 설계 *메모*\n");
+        assertThat(cap.getValue().getSourceFormat()).isEqualTo("md");
+    }
+
+    @Test
+    void createMultipart_markdownAsFilePart_keepsBytes() throws Exception {
+        // 대시보드는 본문을 파일 파트로 보낸다 — LF 가 그대로여야 하고 한글도 UTF-8 로 읽혀야 한다.
+        mockSavedWithId(1L);
+        mockMvc.perform(multipart("/api/artifacts")
+                        .file(new MockMultipartFile("markdown", "source", "text/plain",
+                                "본문\n둘째 줄\n".getBytes(StandardCharsets.UTF_8)))
+                        .file(new MockMultipartFile("assets", "a.png", null, new byte[]{1}))
+                        .param("assetPaths", "images/a.png")
+                        .param("filename", "회의록"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("회의록"))
+                .andExpect(jsonPath("$.assetCount").value(1));
+        ArgumentCaptor<ArtifactEntity> cap = ArgumentCaptor.forClass(ArtifactEntity.class);
+        verify(repository).save(cap.capture());
+        assertThat(cap.getValue().getHtml()).isEqualTo("본문\n둘째 줄\n");
+        assertThat(cap.getValue().isMarkdown()).isTrue();
+    }
+
+    @Test
+    void upload_bothOrNeitherSource_orTooBigMarkdown_rejected() throws Exception {
+        String big = "a".repeat(5 * 1024 * 1024 + 1);
+        for (String body : List.of("{\"html\":\"<p>a\",\"markdown\":\"b\"}", "{\"title\":\"x\"}",
+                "{\"markdown\":\"  \"}", "{\"markdown\":\"" + big + "\"}")) {
+            mockMvc.perform(post("/api/artifacts").contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").exists());
+        }
+        verify(repository, never()).save(any());
+    }
+
+    @Test
+    void update_canSwitchFormat_bothWays() throws Exception {
+        ArtifactEntity existing = saved("t", "<html>old</html>");
+        when(repository.findById(7L)).thenReturn(Optional.of(existing));
+
+        mockMvc.perform(put("/api/artifacts/7").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"markdown\":\"# 새 글\"}")).andExpect(status().isOk());
+        assertThat(existing.isMarkdown()).isTrue();
+        assertThat(existing.getTitle()).isEqualTo("새 글");
+
+        mockMvc.perform(multipart(HttpMethod.PUT, "/api/artifacts/7").param("html", "<p>back</p>"))
+                .andExpect(status().isOk());
+        assertThat(existing.isMarkdown()).isFalse();
+        assertThat(existing.getHtml()).isEqualTo("<p>back</p>");
+    }
+
+    @Test
+    void view_and_embedded_renderMarkdownInSandboxWithAgent() throws Exception {
+        when(repository.findById(7L)).thenReturn(Optional.of(savedMd("t", "**굵게** ![](images/a.png)")));
+        when(assetRepository.findByArtifactIdAndPath(7L, "images/a.png")).thenReturn(Optional.of(
+                new ArtifactAssetEntity(7, "images/a.png", "image/png", new byte[]{1, 2, 3})));
+
+        for (String path : List.of("/artifacts/view/7/", "/api/artifacts/7/embedded")) {
+            mockMvc.perform(get(path))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("Content-Security-Policy", "sandbox allow-scripts"))
+                    .andExpect(result -> assertThat(result.getResponse().getContentAsString())
+                            .contains("<strong>굵게</strong>", "data-sol-comment-agent data-artifact-id=\"7\"")
+                            .contains(path.endsWith("embedded") ? "data:image/png;base64," : "src=\"images/a.png\""));
+        }
+    }
+
+    // ===== 다운로드 (v0.0.112) =====
+
+    @Test
+    void download_returnsUploadedBytes_withoutAgent() throws Exception {
+        String html = "<html><body>원본\r\n</body></html>";
+        String md = "---\ntags: [a]\n---\n# 제목\n";
+        when(repository.findById(7L)).thenReturn(Optional.of(saved("주간 리포트", html)));
+        when(repository.findById(8L)).thenReturn(Optional.of(savedMd("notes.md", md)));
+
+        byte[] got = mockMvc.perform(get("/api/artifacts/7/download"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Security-Policy", "sandbox"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(result -> assertThat(ContentDisposition.parse(
+                        result.getResponse().getHeader("Content-Disposition")))
+                        .matches(ContentDisposition::isAttachment)
+                        .extracting(ContentDisposition::getFilename).isEqualTo("주간 리포트.html"))
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(got).isEqualTo(html.getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(get("/api/artifacts/8/download"))
+                .andExpect(header().string("Content-Type", "text/markdown;charset=UTF-8"))
+                .andExpect(result -> assertThat(ContentDisposition.parse(
+                        result.getResponse().getHeader("Content-Disposition")).getFilename()).isEqualTo("notes.md"))
+                .andExpect(result -> assertThat(result.getResponse().getContentAsByteArray())
+                        .isEqualTo(md.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    void download_missing_returns404() throws Exception {
+        mockMvc.perform(get("/api/artifacts/99/download")).andExpect(status().isNotFound());
     }
 }

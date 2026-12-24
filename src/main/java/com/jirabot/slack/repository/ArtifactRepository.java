@@ -21,6 +21,8 @@ public interface ArtifactRepository extends JpaRepository<ArtifactEntity, Long> 
         long getOpenCommentCount();
         // 주제 폴더 (v0.0.86) — null 이면 미분류. 폴더별 개수는 프론트가 이 값으로 계산한다.
         Long getFolderId();
+        // 원본 형식 (v0.0.112) — "html" | "md"
+        String getSourceFormat();
     }
 
     @Query("SELECT a.id AS id, a.title AS title, a.author AS author, a.createdAt AS createdAt, "
@@ -28,7 +30,7 @@ public interface ArtifactRepository extends JpaRepository<ArtifactEntity, Long> 
             + "(SELECT COUNT(s) FROM ArtifactAssetEntity s WHERE s.artifactId = a.id) AS assetCount, "
             + "(SELECT COUNT(c) FROM ArtifactCommentEntity c WHERE c.artifactId = a.id "
             + "AND c.parentId IS NULL AND c.resolved = false) AS openCommentCount, "
-            + "a.folderId AS folderId "
+            + "a.folderId AS folderId, a.sourceFormat AS sourceFormat "
             + "FROM ArtifactEntity a ORDER BY a.createdAt DESC")
     List<ArtifactSummary> findAllSummaries();
 }

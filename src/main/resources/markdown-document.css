@@ -1,0 +1,26 @@
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #fff; color: #1f2328; font: 16px/1.7 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Malgun Gothic", "Segoe UI", sans-serif; word-break: keep-all; overflow-wrap: anywhere; }
+main { max-width: 860px; margin: 0 auto; padding: 40px 28px 64px; }
+main > :first-child { margin-top: 0; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.35; margin: 1.8em 0 .6em; }
+h1 { font-size: 1.9em; padding-bottom: .3em; border-bottom: 1px solid #d1d9e0; }
+h2 { font-size: 1.45em; padding-bottom: .25em; border-bottom: 1px solid #d1d9e0; }
+h3 { font-size: 1.2em; }
+h4, h5, h6 { font-size: 1em; }
+p, ul, ol, blockquote, table, pre { margin: 0 0 1em; }
+ul, ol { padding-left: 1.7em; }
+li > ul, li > ol { margin-bottom: 0; }
+li:has(> input[type="checkbox"]), li:has(> p > input[type="checkbox"]) { list-style: none; }
+li > input[type="checkbox"], li > p > input[type="checkbox"] { margin: 0 .4em 0 -1.4em; vertical-align: middle; }
+a { color: #0969da; }
+blockquote { padding: 0 1em; color: #59636e; border-left: 4px solid #d1d9e0; }
+code { font: .875em/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "D2Coding", monospace; background: #eff1f3; border-radius: 5px; padding: .15em .35em; }
+pre { background: #f6f8fa; border: 1px solid #d1d9e0; border-radius: 8px; padding: 14px 16px; overflow-x: auto; }
+pre code { background: none; padding: 0; word-break: normal; overflow-wrap: normal; }
+table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+th, td { border: 1px solid #d1d9e0; padding: 6px 12px; }
+th { background: #f6f8fa; }
+img { max-width: 100%; height: auto; }
+hr { border: 0; border-top: 1px solid #d1d9e0; margin: 2em 0; }
+@media (max-width: 600px) { main { padding: 24px 16px 48px; } }
