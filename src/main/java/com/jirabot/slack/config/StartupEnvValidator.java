@@ -45,7 +45,8 @@ public class StartupEnvValidator implements BeanFactoryPostProcessor {
             "ci-alert.fix.prompt-file",
             "ci-alert.code-fix.prompt-file",
             "ci-alert.code-fix.go-check-prompt-file",
-            "nightly-report.prompt-file");
+            "nightly-report.prompt-file",
+            "nightly-report.causes.prompt-file");
 
     @Override
     public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) {

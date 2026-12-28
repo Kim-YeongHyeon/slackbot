@@ -280,6 +280,13 @@ nightly-report:
     mem-pct: 15
     mem-min-mib: 50
     recall-abs: 0.01
+  # 크게 바뀐 값과 관련 있어 보이는 PR 을 그 글의 댓글로 단다 (v0.0.113). GitHub 은 ci-alert.github-token 으로 읽는다.
+  causes:
+    enabled: ${NIGHTLY_REPORT_CAUSES_ENABLED:true}
+    repo: ${NIGHTLY_REPORT_CAUSES_REPO:envector}
+    max-pulls: ${NIGHTLY_REPORT_CAUSES_MAX_PULLS:60}
+    max-chars: ${NIGHTLY_REPORT_CAUSES_MAX_CHARS:120000}
+    prompt-file: ${NIGHTLY_REPORT_CAUSES_PROMPT_FILE:prompts/nightly-cause.md}
 
 # STUDY: Actuator. /actuator/health = 헬스체크. Phase 1에서는 별도 /health 컨트롤러도 제공.
 management:

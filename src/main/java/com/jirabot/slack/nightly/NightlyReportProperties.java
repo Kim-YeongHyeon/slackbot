@@ -21,7 +21,8 @@ public record NightlyReportProperties(
         Integer benchWindowHours,
         Integer timeoutSeconds,
         String promptFile,
-        Thresholds thresholds
+        Thresholds thresholds,
+        Causes causes
 ) {
     public static final String DEFAULT_PROMPT_FILE = "prompts/nightly-trend-report.md";
 
@@ -40,6 +41,24 @@ public record NightlyReportProperties(
 
         public static Thresholds defaults() {
             return new Thresholds(null, null, null, null, null, null);
+        }
+    }
+
+    // 관련 있어 보이는 PR 댓글 (v0.0.113). repo 는 nightly 가 도는 레포(조직은 ci-alert.org).
+    // maxPulls 는 한 번에 읽는 PR 수, maxChars 는 모델에 넘기는 PR 설명·diff 의 전체 길이 상한이다.
+    public record Causes(Boolean enabled, String repo, Integer maxPulls, Integer maxChars, String promptFile) {
+        public static final String DEFAULT_PROMPT_FILE = "prompts/nightly-cause.md";
+
+        public Causes {
+            enabled = enabled == null || enabled;
+            repo = repo == null || repo.isBlank() ? "envector" : repo.strip();
+            maxPulls = maxPulls == null || maxPulls <= 0 ? 60 : maxPulls;
+            maxChars = maxChars == null || maxChars <= 0 ? 120_000 : maxChars;
+            promptFile = promptFile == null || promptFile.isBlank() ? DEFAULT_PROMPT_FILE : promptFile;
+        }
+
+        public static Causes defaults() {
+            return new Causes(null, null, null, null, null);
         }
     }
 
@@ -67,6 +86,9 @@ public record NightlyReportProperties(
         }
         if (thresholds == null) {
             thresholds = Thresholds.defaults();
+        }
+        if (causes == null) {
+            causes = Causes.defaults();
         }
     }
 

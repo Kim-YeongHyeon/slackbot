@@ -57,13 +57,16 @@ public interface SlackNotifier {
     void postBlockMessage(String channel, String threadTs, String text, String blocksJson);
 
     /**
-     * Block Kit 메시지를 채널(또는 user ID 를 주면 그 사람 DM)에 새 글로 올린다. 링크 미리보기는 붙지 않는다.
+     * 채널(또는 user ID 를 주면 그 사람 DM)에 새 글을 올리고, 올라간 위치를 돌려준다. 링크 미리보기는 붙지 않는다.
      *
-     * @param text       알림·Block Kit 미지원 클라이언트용 대체 텍스트
-     * @param blocksJson Block Kit JSON 배열 문자열
-     * @return Slack 이 받아들였으면 true. 거절·전송 실패면 false (호출부가 텍스트로 다시 보낼 수 있게)
+     * @param text       본문. 블록이 있으면 알림·Block Kit 미지원 클라이언트용 대체 텍스트
+     * @param blocksJson Block Kit JSON 배열 문자열 (null 이면 text 만)
+     * @return Slack 이 받아들인 글의 위치. 거절·전송 실패면 empty (호출부가 텍스트로 다시 보낼 수 있게)
      */
-    boolean postBlocks(String channel, String text, String blocksJson);
+    Optional<PostedMessage> postNew(String channel, String text, String blocksJson);
+
+    // channel 은 Slack 이 답한 실제 채널이다 — DM 은 user ID 로 보내도 D… 채널이 온다. 스레드 답글은 이 값으로 단다.
+    record PostedMessage(String channel, String ts) {}
 
     /**
      * 기존 메시지를 업데이트한다 (chat.update API).

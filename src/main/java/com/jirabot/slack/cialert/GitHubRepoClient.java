@@ -27,6 +27,21 @@ public interface GitHubRepoClient {
     // ancestorSha 가 sha 의 이력에 들어 있는가 (같은 커밋 포함).
     boolean contains(String repo, String ancestorSha, String sha);
 
+    // head 에는 있고 base 에는 없는 커밋 (오래된 순, 최대 250개). 파일 목록은 읽지 않는다 (v0.0.113).
+    Comparison compare(String repo, String base, String head);
+
+    PullInfo pull(String repo, int number);
+
+    // PR 이 바꾼 파일과 diff (최대 100개). 너무 큰 파일은 GitHub 이 patch 를 빼고 준다 (그때는 "").
+    List<FileChange> pullChanges(String repo, int number);
+
+    // totalCommits 는 commits 에 담지 못한 것까지 센 수. behindBy > 0 이면 base 에만 있는 커밋이 있다(되돌린 버전).
+    record Comparison(String htmlUrl, int totalCommits, int behindBy, List<CommitInfo> commits) {}
+
+    record CommitInfo(String sha, String message, String htmlUrl) {}
+
+    record FileChange(String path, int additions, int deletions, String patch) {}
+
     // mergeCommitSha: 머지된 PR 이 base 에 남긴 커밋 (머지 전이면 의미 없음)
     record PullInfo(int number, String title, String body, String htmlUrl, String headRef, boolean merged,
                     String mergeCommitSha) {

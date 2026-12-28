@@ -28,7 +28,7 @@ Slack 채널에서 자연어로 메시지를 보내면 AI가 자동 분류하여
 | Safari 에서 ngrok 경고 페이지 재등장 방지 | ngrok 무료 도메인으로 들어온 요청에 Go 봇이 경고 통과 쿠키를 일반 쿠키(Lax·Secure·1년)로 다시 심어, Safari 의 iframe·fetch 요청(임베드 Grafana 등)도 통과 — v0.0.107 |
 | 리뷰 화면 시리즈 이동 | 리뷰 화면에서 다른 아티팩트 링크(시리즈 목차)를 누르면 그 편의 리뷰 화면으로 넘어가, 댓글이 단 편에서만 보이고 그 편에 저장됨 — v0.0.108 |
 | scrum 변경 리포트 | `@지라 scrum` 은 직전 평일 11:00 ~ 오늘 10:15 에 바뀐 이슈만 사람별로(Jira 변경 기록 기준), 전체 목록은 `@지라 scrum 전체` — v0.0.109 |
-| envector nightly 추이 리포트 | 매일 09:00 #sol-dev-alarm 의 지난 7일 nightly(속도·CPU·메모리)를 같은 데이터셋끼리 비교해, 크게 바뀐 것과 추세를 Opus 5.6(effort medium)이 정리해 같은 채널에 올림 — v0.0.110, 수치는 표로·resource report 가 없는 밤도 비교 — v0.0.111 |
+| envector nightly 추이 리포트 | 매일 09:00 #sol-dev-alarm 의 지난 7일 nightly(속도·CPU·메모리)를 같은 데이터셋끼리 비교해, 크게 바뀐 것과 추세를 Opus 5.6(effort medium)이 정리해 같은 채널에 올림 — v0.0.110, 수치는 표로·resource report 가 없는 밤도 비교 — v0.0.111, 크게 바뀐 값과 관련 있어 보이는 PR 을 스레드 댓글로 — v0.0.113 |
 | 아티팩트 다운로드·Markdown | 올린 원본을 ⋯ 메뉴·리뷰 화면에서 내려받고(자산이 있으면 zip), `.md` 도 올려 문서로 보고 댓글을 달 수 있음 — v0.0.112 |
 | 채널 제한 | 허용된 채널에서만 봇 동작 |
 
@@ -204,7 +204,7 @@ sudo docker run --rm -v "$PWD/rag":/rag -w /rag python:3.12-slim \
 - 변환한 문서도 HTML 아티팩트와 같은 CSP `sandbox allow-scripts` 로만 서빙한다.
 - 대시보드는 자산과 함께 올릴 때 본문을 파일 파트로 보낸다. 글자 필드로 보내면 브라우저가 줄바꿈을 CRLF 로 바꿔 원본이 달라진다.
 
-### envector nightly 추이 리포트 (v0.0.110, 표 v0.0.111)
+### envector nightly 추이 리포트 (v0.0.110, 표 v0.0.111, 원인 PR 댓글 v0.0.113)
 
 envector nightly 는 하룻밤에 #sol-dev-alarm 에 글 4개를 올린다. 매일 09:00(KST, 주말 포함) 봇이 지난 7일치를 다시 읽어
 가장 최근 nightly 를 이전 nightly 들과 비교하고, 그 결과를 같은 채널에 새 글로 올린다.
@@ -256,6 +256,17 @@ envector nightly 는 하룻밤에 #sol-dev-alarm 에 글 4개를 올린다. 매�
 - 설정(`application.yml` 의 `nightly-report.*`): `NIGHTLY_REPORT_ENABLED`(true), `NIGHTLY_REPORT_CRON`(`0 0 9 * * *`),
   `NIGHTLY_REPORT_CHANNEL`·`NIGHTLY_REPORT_BOT_IDS`(비면 `ci-alert` 의 채널·알림 앱), `NIGHTLY_REPORT_MODEL`(`claude-opus-5-6`),
   `NIGHTLY_REPORT_EFFORT`(`medium`), `NIGHTLY_REPORT_LOOKBACK_DAYS`(7), `NIGHTLY_REPORT_TIMEOUT_SECONDS`(180).
+- **관련 있어 보이는 PR 댓글 (v0.0.113)**: 크게 바뀐 값이 있으면 리포트 글의 스레드에 댓글 하나를 단다. 좋아진 것과 나빠진 것을
+  나눠서 PR 링크, 어떤 수정이었는지, 왜 관련 있어 보이는지, 가능성(높음·보통·낮음)을 적는다. **추정이지 확정된 원인이 아니다.**
+  1. `NightlyShift` — 지표마다 지금 수준이 시작된 밤을 찾고, 바로 앞 비교 대상 밤과 `commit`·`server` 버전을 비교한다.
+     버전이 같으면 PR 때문일 수 없으므로 GitHub 과 모델을 부르지 않고 그렇게 적는다.
+  2. `NightlyPrCollector` — GitHub compare 로 두 버전 사이의 PR 을 모은다. 서브모듈(HE-KMS, evi, HE-KMS 안의 evi)이 바뀌었으면
+     그 레포의 PR 까지 따라간다. 문서·테스트·CI 만 바꾼 PR 은 뺀다(nightly 워크플로는 측정 조건을 바꿀 수 있어 남긴다).
+  3. `NightlyCauseAnalyzer` — PR 설명과 diff 앞부분을 모델에 주고 JSON 으로 받는다(`prompts/nightly-cause.md`).
+     후보에 없는 PR 은 버리고, 제목·링크는 GitHub 값을 쓴다. 맞는 PR 이 없으면 "못 찾음"으로 적는다.
+  - 본문을 먼저 올리고 댓글을 만든다(실측 PR 60여 개에 약 80초). GitHub·모델이 실패해도 본문은 그대로이고, 댓글에 실패했다고 적는다.
+  - GitHub 은 `GITHUB_ALERT_TOKEN` 으로 읽는다. license-manager·enword 레포는 따라가지 않는다.
+  - 설정: `NIGHTLY_REPORT_CAUSES_ENABLED`(true), `…_REPO`(`envector`), `…_MAX_PULLS`(60), `…_MAX_CHARS`(120000), `…_PROMPT_FILE`.
 - 함께 고친 것: Slack WebClient 의 응답 버퍼를 8MB 로 늘렸다. 블록이 든 `conversations.history` 200건 한 페이지가 기본 256KB 를
   넘어 `DataBufferLimitException` 이 났다.
 

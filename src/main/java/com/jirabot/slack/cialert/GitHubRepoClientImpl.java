@@ -97,6 +97,30 @@ public class GitHubRepoClientImpl implements GitHubRepoClient {
         return "ahead".equals(status) || "identical".equals(status);
     }
 
+    @Override
+    public Comparison compare(String repo, String base, String head) {
+        JsonNode c = call(HttpMethod.GET, "/repos/{org}/{repo}/compare/{base}...{head}", null, org, repo, base, head);
+        List<CommitInfo> commits = new ArrayList<>();
+        c.path("commits").forEach(n -> commits.add(new CommitInfo(n.path("sha").asText(""),
+                n.path("commit").path("message").asText(""), n.path("html_url").asText(""))));
+        return new Comparison(c.path("html_url").asText(""), c.path("total_commits").asInt(commits.size()),
+                c.path("behind_by").asInt(), commits);
+    }
+
+    @Override
+    public PullInfo pull(String repo, int number) {
+        return pull(call(HttpMethod.GET, "/repos/{org}/{repo}/pulls/{n}", null, org, repo, number));
+    }
+
+    @Override
+    public List<FileChange> pullChanges(String repo, int number) {
+        List<FileChange> out = new ArrayList<>();
+        call(HttpMethod.GET, "/repos/{org}/{repo}/pulls/{n}/files?per_page=100", null, org, repo, number)
+                .forEach(f -> out.add(new FileChange(f.path("filename").asText(""), f.path("additions").asInt(),
+                        f.path("deletions").asInt(), f.path("patch").asText(""))));
+        return out;
+    }
+
     private static PullInfo pull(JsonNode p) {
         return new PullInfo(p.path("number").asInt(), p.path("title").asText(""), p.path("body").asText(""),
                 p.path("html_url").asText(""), p.path("head").path("ref").asText(""),

@@ -1,15 +1,9 @@
 package com.jirabot.slack.nightly;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.jirabot.slack.client.process.ClaudeCliFlags;
-import com.jirabot.slack.client.process.ProcessRunner;
-import com.jirabot.slack.config.ClaudeProperties;
 import com.jirabot.slack.nightly.NightlyReportProperties.Thresholds;
 import com.jirabot.slack.nightly.NightlyTrend.Area;
 import com.jirabot.slack.nightly.NightlyTrend.Change;
 import com.jirabot.slack.nightly.NightlyTrend.Point;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -18,94 +12,27 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
-// STUDY: nightly 추이 설명을 claude -p 로 쓴다 (v0.0.110). CiFailureAnalyzer 와 같은 방식 — 도구·MCP 없이
-//        (LEAN_FLAGS) 한 번만 응답하므로, 알림 글에 지시문이 섞여 있어도 아무것도 실행할 수 없다.
-//        모델·effort 는 설정값(기본 claude-opus-5-6, medium)이고, 숫자는 모두 Java 가 계산해서 넘긴다.
+// STUDY: nightly 추이 설명을 모델이 쓴다 (v0.0.110). 숫자는 모두 Java 가 계산해서 넘기고 모델은 설명만 한다.
+//        모델 호출(명령·재시도·응답 읽기)은 NightlyClaudeCli 가 맡는다.
 @Component
 public class NightlyTrendAnalyzer {
 
-    private static final Logger log = LoggerFactory.getLogger(NightlyTrendAnalyzer.class);
-    private static final int ATTEMPTS = 2;
     static final DateTimeFormatter KST =
             DateTimeFormatter.ofPattern("M/d HH:mm").withZone(ZoneId.of("Asia/Seoul"));
 
-    private final ProcessRunner processRunner;
-    private final ClaudeProperties claudeProps;
+    private final NightlyClaudeCli cli;
     private final NightlyReportProperties props;
-    private final ObjectMapper objectMapper;
 
-    public NightlyTrendAnalyzer(ProcessRunner processRunner, ClaudeProperties claudeProps,
-                                NightlyReportProperties props, ObjectMapper objectMapper) {
-        this.processRunner = processRunner;
-        this.claudeProps = claudeProps;
+    public NightlyTrendAnalyzer(NightlyClaudeCli cli, NightlyReportProperties props) {
+        this.cli = cli;
         this.props = props;
-        this.objectMapper = objectMapper;
     }
 
     /** 표 위에 붙일 짧은 요약(Slack mrkdwn). 실패하면 empty — 호출부가 요약 없이 표만 올린다. */
     public Optional<String> write(NightlyTrend.Result result) {
-        String stdin = buildInput(result, props.thresholds());
-        for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
-            ProcessRunner.Result r = processRunner.run(command(), stdin, Duration.ofSeconds(props.timeoutSeconds()));
-            if (r.timedOut()) {
-                log.warn("nightly trend report timed out attempt={}", attempt);
-                return Optional.empty();
-            }
-            Optional<String> text = r.exitCode() == 0 ? parse(r.stdout()) : Optional.empty();
-            if (text.isPresent()) {
-                return text;
-            }
-            log.warn("nightly trend report attempt {} failed exit={} stderr={}", attempt, r.exitCode(),
-                    r.stderr() == null ? "" : r.stderr().lines().findFirst().orElse(""));
-        }
-        return Optional.empty();
-    }
-
-    List<String> command() {
-        List<String> cmd = new ArrayList<>(List.of(
-                claudeProps.cliPath(), "-p",
-                "--output-format", "json",
-                "--permission-mode", "plan",
-                "--max-turns", "1",
-                "--model", props.model()));
-        if (!props.effort().isEmpty()) {
-            cmd.add("--effort");
-            cmd.add(props.effort());
-        }
-        cmd.addAll(ClaudeCliFlags.LEAN_FLAGS);
-        cmd.add("--system-prompt-file");
-        cmd.add(props.promptFile());
-        return cmd;
-    }
-
-    // STUDY: 새 모델 이름을 CLI 가 아직 모르면 stderr 에 "unrecognized_model" 경고를 내지만 stdout JSON 은 정상이다
-    //        (실측 2026-12-22, CLI 2.1.322 + claude-opus-5-6). 그래서 stdout 만 본다.
-    Optional<String> parse(String stdout) {
-        try {
-            JsonNode envelope = objectMapper.readTree(stdout);
-            if (envelope.path("is_error").asBoolean(false)) {
-                return Optional.empty();
-            }
-            String text = stripFence(envelope.path("result").asText("")).strip();
-            return text.isEmpty() ? Optional.empty() : Optional.of(text);
-        } catch (Exception e) {
-            log.warn("nightly trend report parse failed: {}", e.toString());
-            return Optional.empty();
-        }
-    }
-
-    // 모델이 본문 전체를 ``` 로 감싸면 Slack 에서 코드 블록으로 보이므로 벗긴다.
-    static String stripFence(String s) {
-        String t = s.strip();
-        if (t.startsWith("```") && t.endsWith("```") && t.length() >= 6) {
-            int nl = t.indexOf('\n');
-            return nl < 0 ? "" : t.substring(nl + 1, t.length() - 3);
-        }
-        return t;
+        return cli.ask(props.promptFile(), buildInput(result, props.thresholds()));
     }
 
     // STUDY: 알림 글(서비스 이름·버전 문자열 등)은 외부 입력이다. <data> 로 감싸서 system prompt 의
@@ -196,7 +123,7 @@ public class NightlyTrendAnalyzer {
         return sb.toString();
     }
 
-    private static String history(List<Point> points) {
+    static String history(List<Point> points) {
         List<String> parts = new ArrayList<>();
         for (Point p : points) {
             parts.add(day(p.at()) + " " + NightlyTrend.fmt(p.value()));
@@ -204,7 +131,7 @@ public class NightlyTrendAnalyzer {
         return String.join(" → ", parts);
     }
 
-    private static String day(Instant at) {
+    static String day(Instant at) {
         return DateTimeFormatter.ofPattern("M/d", Locale.KOREAN).withZone(ZoneId.of("Asia/Seoul")).format(at);
     }
 

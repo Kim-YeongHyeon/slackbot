@@ -27,12 +27,13 @@ class NightlyTrendAnalyzerTest {
 
     private final ObjectMapper om = new ObjectMapper();
     private ProcessRunner runner;
+    private NightlyClaudeCli cli;
     private NightlyTrendAnalyzer analyzer;
 
     private static final Instant D0 = Instant.parse("2026-12-18T19:00:00Z");
 
     static NightlyReportProperties props(String model, String effort) {
-        return new NightlyReportProperties(true, "CTEST", List.of("BALARM01"), model, effort, 7, 3, 60, null, null);
+        return new NightlyReportProperties(true, "CTEST", List.of("BALARM01"), model, effort, 7, 3, 60, null, null, null);
     }
 
     @BeforeEach
@@ -40,7 +41,9 @@ class NightlyTrendAnalyzerTest {
         runner = mock(ProcessRunner.class);
         ClaudeProperties claude = new ClaudeProperties("claude", "claude-sonnet-4-6", "claude-haiku-4-5",
                 5, "plan", 1, true);
-        analyzer = new NightlyTrendAnalyzer(runner, claude, props("claude-opus-5-6", "medium"), om);
+        NightlyReportProperties props = props("claude-opus-5-6", "medium");
+        cli = new NightlyClaudeCli(runner, claude, props, om);
+        analyzer = new NightlyTrendAnalyzer(cli, props);
     }
 
     private NightlyTrend.Result result() {
@@ -56,7 +59,7 @@ class NightlyTrendAnalyzerTest {
 
     @Test
     void commandUsesConfiguredModelEffortAndNoTools() {
-        List<String> cmd = analyzer.command();
+        List<String> cmd = cli.command(NightlyReportProperties.DEFAULT_PROMPT_FILE);
         assertThat(cmd).containsSequence("--model", "claude-opus-5-6");
         assertThat(cmd).containsSequence("--effort", "medium");
         assertThat(cmd).containsSequence("--max-turns", "1");
@@ -66,9 +69,9 @@ class NightlyTrendAnalyzerTest {
 
     @Test
     void blankEffortOmitsTheFlag() {
-        NightlyTrendAnalyzer noEffort = new NightlyTrendAnalyzer(runner,
+        NightlyClaudeCli noEffort = new NightlyClaudeCli(runner,
                 new ClaudeProperties("claude", "m", "f", 5, "plan", 1, true), props("claude-opus-5-6", " "), om);
-        assertThat(noEffort.command()).doesNotContain("--effort");
+        assertThat(noEffort.command("p.md")).doesNotContain("--effort");
     }
 
     @Test
@@ -107,14 +110,14 @@ class NightlyTrendAnalyzerTest {
 
     @Test
     void blankOrGarbageOutputIsEmpty() throws Exception {
-        assertThat(analyzer.parse(envelope("   ", false))).isEmpty();
-        assertThat(analyzer.parse("not json")).isEmpty();
+        assertThat(cli.parse(envelope("   ", false))).isEmpty();
+        assertThat(cli.parse("not json")).isEmpty();
     }
 
     @Test
     void wholeReplyFenceIsStripped() {
-        assertThat(NightlyTrendAnalyzer.stripFence("```\n큰 변화 없어요.\n```")).isEqualTo("큰 변화 없어요.\n");
-        assertThat(NightlyTrendAnalyzer.stripFence("앞 `코드` 뒤")).isEqualTo("앞 `코드` 뒤");
+        assertThat(NightlyClaudeCli.stripFence("```\n큰 변화 없어요.\n```")).isEqualTo("큰 변화 없어요.\n");
+        assertThat(NightlyClaudeCli.stripFence("앞 `코드` 뒤")).isEqualTo("앞 `코드` 뒤");
     }
 
     @Test

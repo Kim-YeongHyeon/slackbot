@@ -58,6 +58,32 @@ class GitHubRepoClientImplTest {
     }
 
     @Test
+    void compare_readsCommitsAndTotal() throws Exception {
+        server.enqueue(json(200, """
+                {"html_url":"cmp","total_commits":300,"behind_by":2,"commits":[
+                  {"sha":"aaa111","html_url":"c1","commit":{"message":"perf: x (#7)\\n\\nbody"}}]}"""));
+
+        GitHubRepoClient.Comparison c = client.compare("evi", "b1", "h1");
+
+        assertThat(c.htmlUrl()).isEqualTo("cmp");
+        assertThat(c.totalCommits()).isEqualTo(300);
+        assertThat(c.behindBy()).isEqualTo(2);
+        assertThat(c.commits()).containsExactly(
+                new GitHubRepoClient.CommitInfo("aaa111", "perf: x (#7)\n\nbody", "c1"));
+        assertThat(server.takeRequest().getPath()).isEqualTo("/repos/CryptoLabInc/evi/compare/b1...h1");
+    }
+
+    @Test
+    void pullAndChanges_readDetailAndMissingPatch() {
+        server.enqueue(json(200, "{\"number\":7,\"title\":\"perf: x\",\"body\":null,\"html_url\":\"u7\",\"merged_at\":\"t\"}"));
+        server.enqueue(json(200, "[{\"filename\":\"a.go\",\"additions\":3,\"deletions\":1,\"patch\":\"@@\"},{\"filename\":\"b.bin\"}]"));
+
+        assertThat(client.pull("evi", 7).title()).isEqualTo("perf: x");
+        assertThat(client.pullChanges("evi", 7)).containsExactly(
+                new GitHubRepoClient.FileChange("a.go", 3, 1, "@@"), new GitHubRepoClient.FileChange("b.bin", 0, 0, ""));
+    }
+
+    @Test
     void createPull_postsJsonBody() throws Exception {
         server.enqueue(json(201, "{\"number\":9,\"title\":\"T\",\"body\":\"B\",\"html_url\":\"u\",\"head\":{\"ref\":\"bot/x\"}}"));
 

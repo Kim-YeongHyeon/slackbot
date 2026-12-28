@@ -38,10 +38,11 @@ class SlackNotifierImplTest {
     }
 
     @Test
-    void postBlocksSendsTopLevelMessageWithoutUnfurl() throws Exception {
-        respond(200, "{\"ok\":true,\"ts\":\"1.0\"}");
+    void postNewSendsTopLevelMessageWithoutUnfurl() throws Exception {
+        respond(200, "{\"ok\":true,\"channel\":\"DTEST\",\"ts\":\"1.0\"}");
 
-        assertThat(slack.postBlocks("CTEST", "대체 글", BLOCKS)).isTrue();
+        assertThat(slack.postNew("CTEST", "대체 글", BLOCKS))
+                .contains(new SlackNotifier.PostedMessage("DTEST", "1.0"));
 
         RecordedRequest request = server.takeRequest();
         assertThat(request.getPath()).endsWith("/chat.postMessage");
@@ -55,16 +56,25 @@ class SlackNotifierImplTest {
     }
 
     @Test
-    void postBlocksReportsRejection() {
+    void postNewReportsRejection() {
         // Slack 은 형식 오류도 HTTP 200 으로 답한다
         respond(200, "{\"ok\":false,\"error\":\"invalid_blocks\",\"response_metadata\":{\"messages\":[\"bad\"]}}");
-        assertThat(slack.postBlocks("CTEST", "t", BLOCKS)).isFalse();
+        assertThat(slack.postNew("CTEST", "t", BLOCKS)).isEmpty();
     }
 
     @Test
-    void postBlocksReportsTransportFailureAndBrokenJson() {
+    void postNewReportsTransportFailureAndBrokenJson() {
         respond(500, "oops");
-        assertThat(slack.postBlocks("CTEST", "t", BLOCKS)).isFalse();
-        assertThat(slack.postBlocks("CTEST", "t", "not json")).isFalse();
+        assertThat(slack.postNew("CTEST", "t", BLOCKS)).isEmpty();
+        assertThat(slack.postNew("CTEST", "t", "not json")).isEmpty();
+    }
+
+    @Test
+    void postNewWithoutBlocksSendsTextOnly() throws Exception {
+        respond(200, "{\"ok\":true,\"ts\":\"2.0\"}");
+        // 응답에 채널이 없으면 보낸 채널을 그대로 쓴다
+        assertThat(slack.postNew("CTEST", "글만", null)).contains(new SlackNotifier.PostedMessage("CTEST", "2.0"));
+        JsonNode body = new ObjectMapper().readTree(server.takeRequest().getBody().readUtf8());
+        assertThat(body.has("blocks")).isFalse();
     }
 }

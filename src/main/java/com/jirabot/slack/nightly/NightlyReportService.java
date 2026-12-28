@@ -1,6 +1,7 @@
 package com.jirabot.slack.nightly;
 
 import com.jirabot.slack.client.SlackNotifier;
+import com.jirabot.slack.client.SlackNotifier.PostedMessage;
 import com.jirabot.slack.config.AsyncConfig;
 import com.jirabot.slack.nightly.NightlyTrend.Change;
 import java.time.Clock;
@@ -10,6 +11,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
@@ -38,6 +40,7 @@ public class NightlyReportService {
     private final NightlyReportProperties props;
     private final NightlyCollector collector;
     private final NightlyTrendAnalyzer analyzer;
+    private final NightlyCauseFinder causeFinder;
     private final SlackNotifier slack;
     private final Executor executor;
     private final Clock clock;
@@ -45,16 +48,17 @@ public class NightlyReportService {
 
     @Autowired
     public NightlyReportService(NightlyReportProperties props, NightlyCollector collector,
-                                NightlyTrendAnalyzer analyzer, SlackNotifier slack,
+                                NightlyTrendAnalyzer analyzer, NightlyCauseFinder causeFinder, SlackNotifier slack,
                                 @Qualifier(AsyncConfig.CI_ALERT_EXECUTOR) Executor executor) {
-        this(props, collector, analyzer, slack, executor, Clock.systemUTC());
+        this(props, collector, analyzer, causeFinder, slack, executor, Clock.systemUTC());
     }
 
     NightlyReportService(NightlyReportProperties props, NightlyCollector collector, NightlyTrendAnalyzer analyzer,
-                         SlackNotifier slack, Executor executor, Clock clock) {
+                         NightlyCauseFinder causeFinder, SlackNotifier slack, Executor executor, Clock clock) {
         this.props = props;
         this.collector = collector;
         this.analyzer = analyzer;
+        this.causeFinder = causeFinder;
         this.slack = slack;
         this.executor = executor;
         this.clock = clock;
@@ -109,9 +113,10 @@ public class NightlyReportService {
     }
 
     // text 는 알림 미리보기이자 Slack 이 블록을 거절했을 때 대신 올릴 글이다. blocks 가 null 이면 text 만 보낸다.
-    record Report(String text, String blocks) {
+    // trend 는 댓글(원인 PR)에 쓸 비교 결과다. 비교하지 못한 날은 null.
+    record Report(String text, String blocks, NightlyTrend.Result trend) {
         static Report textOnly(String text) {
-            return new Report(text, null);
+            return new Report(text, null, null);
         }
     }
 
@@ -125,7 +130,11 @@ public class NightlyReportService {
             log.error("nightly-report failed", e);
             report = Report.textOnly(":warning: nightly 추이 리포트를 만들지 못했어요: " + e.getMessage());
         }
-        deliver(dryRunUser, report);
+        // STUDY: 본문을 먼저 올리고 댓글은 그 뒤에 만든다. PR 조회와 모델 호출이 느리거나 실패해도 09:00 글은 늦지 않는다.
+        Optional<PostedMessage> posted = deliver(dryRunUser, report);
+        if (report.trend() != null && posted.isPresent()) {
+            replyWithCauses(posted.get(), report.trend());
+        }
         return report;
     }
 
@@ -145,7 +154,7 @@ public class NightlyReportService {
         String header = header(now, result);
         String summary = analyzer.write(result).orElse(NO_SUMMARY);
         return new Report(header + "\n" + summary + "\n" + changeList(result),
-                NightlyReportBlocks.build(header, summary, result));
+                NightlyReportBlocks.build(header, summary, result), result);
     }
 
     private String header(Instant now, NightlyTrend.Result r) {
@@ -197,16 +206,18 @@ public class NightlyReportService {
         return sb.toString().stripTrailing();
     }
 
-    private void deliver(String dryRunUser, Report report) {
-        boolean dm = dryRunUser != null && !dryRunUser.isBlank();
-        if (report.blocks() != null
-                && slack.postBlocks(dm ? dryRunUser : props.channel(), report.text(), report.blocks())) {
-            return;
-        }
-        if (dm) {
-            slack.sendDirectMessage(dryRunUser, report.text());
-        } else {
-            slack.postMessage(props.channel(), report.text());
+    private Optional<PostedMessage> deliver(String dryRunUser, Report report) {
+        String target = dryRunUser != null && !dryRunUser.isBlank() ? dryRunUser : props.channel();
+        Optional<PostedMessage> posted = report.blocks() == null ? Optional.empty()
+                : slack.postNew(target, report.text(), report.blocks());
+        return posted.isPresent() ? posted : slack.postNew(target, report.text(), null);
+    }
+
+    private void replyWithCauses(PostedMessage post, NightlyTrend.Result trend) {
+        try {
+            causeFinder.reply(trend).ifPresent(text -> slack.postThreadReplyTs(post.channel(), post.ts(), text));
+        } catch (RuntimeException e) {
+            log.error("nightly-report cause reply failed", e);
         }
     }
 }

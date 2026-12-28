@@ -8,8 +8,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -27,6 +30,7 @@ import java.util.concurrent.Executor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 class NightlyReportServiceTest {
 
@@ -36,11 +40,12 @@ class NightlyReportServiceTest {
 
     private NightlyCollector collector;
     private NightlyTrendAnalyzer analyzer;
+    private NightlyCauseFinder causeFinder;
     private SlackNotifier slack;
     private final List<Runnable> queued = new ArrayList<>();
 
     private NightlyReportService service(NightlyReportProperties props, Executor executor) {
-        return new NightlyReportService(props, collector, analyzer, slack, executor, Clock.fixed(NOW, ZoneOffset.UTC));
+        return new NightlyReportService(props, collector, analyzer, causeFinder, slack, executor, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     private NightlyReportService service() {
@@ -51,9 +56,12 @@ class NightlyReportServiceTest {
     void setUp() {
         collector = mock(NightlyCollector.class);
         analyzer = mock(NightlyTrendAnalyzer.class);
+        causeFinder = mock(NightlyCauseFinder.class);
+        when(causeFinder.reply(any())).thenReturn(Optional.empty());
         slack = mock(SlackNotifier.class);
         when(slack.getPermalink(anyString(), anyString())).thenReturn(Optional.of("https://example.invalid/p/1"));
-        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(true);
+        when(slack.postNew(anyString(), anyString(), any())).thenAnswer(
+                i -> Optional.of(new SlackNotifier.PostedMessage("D-OR-" + i.getArgument(0), "9.1")));
     }
 
     private void twoNights(double qpsToday) {
@@ -78,20 +86,19 @@ class NightlyReportServiceTest {
                 .doesNotContain(":warning:");
         assertThat(report.blocks()).contains("\"type\":\"table\"").contains("QPS 가 크게 줄었어요.")
                 .contains("🔴 800 (-20.0%)");
-        verify(slack).postBlocks("CTEST", report.text(), report.blocks());
-        verify(slack, never()).postMessage(anyString(), anyString());
-        verify(slack, never()).sendDirectMessage(anyString(), anyString());
+        verify(slack).postNew("CTEST", report.text(), report.blocks());
+        verify(slack, never()).postNew(anyString(), anyString(), isNull());
     }
 
     @Test
     void rejectedBlocksFallBackToText() {
         twoNights(800);
         when(analyzer.write(any())).thenReturn(Optional.of("QPS 가 크게 줄었어요."));
-        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(false);
+        when(slack.postNew(anyString(), anyString(), anyString())).thenReturn(Optional.empty());
 
         NightlyReportService.Report report = service().runNow(null);
 
-        verify(slack).postMessage("CTEST", report.text());
+        verify(slack).postNew("CTEST", report.text(), null);
     }
 
     @Test
@@ -146,8 +153,8 @@ class NightlyReportServiceTest {
 
         assertThat(report.text()).startsWith(":warning: 지난밤 nightly 결과가 없어요 (마지막: 12/22 03:00)");
         verifyNoInteractions(analyzer);
-        verify(slack).postMessage("CTEST", report.text());
-        verify(slack, never()).postBlocks(anyString(), anyString(), anyString());
+        verify(slack).postNew("CTEST", report.text(), null);
+        verify(slack, never()).postNew(anyString(), anyString(), anyString());
     }
 
     @Test
@@ -162,7 +169,7 @@ class NightlyReportServiceTest {
         when(collector.collect(any(), any(), any(), any())).thenThrow(new IllegalStateException("Slack down"));
         String text = service().runNow(null).text();
         assertThat(text).isEqualTo(":warning: nightly 추이 리포트를 만들지 못했어요: Slack down");
-        verify(slack).postMessage("CTEST", text);
+        verify(slack).postNew("CTEST", text, null);
     }
 
     @Test
@@ -172,21 +179,71 @@ class NightlyReportServiceTest {
 
         NightlyReportService.Report report = service().runNow("UTESTER1");
 
-        verify(slack).postBlocks("UTESTER1", report.text(), report.blocks());
-        verify(slack, never()).postBlocks(eq("CTEST"), anyString(), anyString());
-        verify(slack, never()).postMessage(anyString(), anyString());
+        verify(slack).postNew("UTESTER1", report.text(), report.blocks());
+        verify(slack, never()).postNew(eq("CTEST"), anyString(), anyString());
+        verify(slack, never()).postNew(eq("CTEST"), anyString(), any());
     }
 
     @Test
     void rejectedDryRunFallsBackToTheSameDm() {
         twoNights(1000);
         when(analyzer.write(any())).thenReturn(Optional.of("큰 변화 없어요."));
-        when(slack.postBlocks(anyString(), anyString(), anyString())).thenReturn(false);
+        when(slack.postNew(anyString(), anyString(), anyString())).thenReturn(Optional.empty());
 
         NightlyReportService.Report report = service().runNow("UTESTER1");
 
-        verify(slack).sendDirectMessage("UTESTER1", report.text());
-        verify(slack, never()).postMessage(anyString(), anyString());
+        verify(slack).postNew("UTESTER1", report.text(), null);
+        verify(slack, never()).postNew(eq("CTEST"), anyString(), any());
+    }
+
+    @Test
+    void causesAreRepliedInTheThreadOfThePostedReport() {
+        twoNights(800);
+        when(analyzer.write(any())).thenReturn(Optional.of("요약"));
+        when(causeFinder.reply(any())).thenReturn(Optional.of("관련 PR"));
+
+        service().runNow(null);
+
+        // 채널은 Slack 이 답한 값(DM 이면 D…)을 쓴다. 본문이 먼저, 댓글이 나중이다.
+        InOrder order = inOrder(slack, causeFinder);
+        order.verify(slack).postNew(eq("CTEST"), anyString(), anyString());
+        order.verify(causeFinder).reply(any());
+        order.verify(slack).postThreadReplyTs("D-OR-CTEST", "9.1", "관련 PR");
+    }
+
+    @Test
+    void causesFollowTheTextFallbackPost() {
+        twoNights(800);
+        when(analyzer.write(any())).thenReturn(Optional.of("요약"));
+        when(causeFinder.reply(any())).thenReturn(Optional.of("관련 PR"));
+        when(slack.postNew(anyString(), anyString(), anyString())).thenReturn(Optional.empty());
+
+        service().runNow("UTESTER1");
+
+        verify(slack).postThreadReplyTs("D-OR-UTESTER1", "9.1", "관련 PR");
+    }
+
+    @Test
+    void noReplyWhenNothingToSayOrNothingWasPosted() {
+        twoNights(1000);
+        when(analyzer.write(any())).thenReturn(Optional.of("큰 변화 없어요."));
+        service().runNow(null);
+
+        when(slack.postNew(anyString(), anyString(), any())).thenReturn(Optional.empty());
+        service().runNow(null);
+
+        verify(causeFinder, times(1)).reply(any());
+        verify(slack, never()).postThreadReplyTs(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void causeFailureDoesNotBreakTheReport() {
+        twoNights(800);
+        when(analyzer.write(any())).thenReturn(Optional.of("요약"));
+        when(causeFinder.reply(any())).thenThrow(new IllegalStateException("boom"));
+
+        assertThat(service().runNow(null).text()).contains("요약").doesNotContain(":warning:");
+        verify(slack, times(1)).postNew(anyString(), anyString(), any());
     }
 
     @Test
@@ -198,10 +255,10 @@ class NightlyReportServiceTest {
         svc.submit(null);
         assertThatThrownBy(() -> svc.submit(null)).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("이미 만드는 중");
-        verify(slack, never()).postBlocks(anyString(), anyString(), anyString());
+        verify(slack, never()).postNew(anyString(), anyString(), anyString());
 
         queued.remove(0).run();
-        verify(slack).postBlocks(eq("CTEST"), anyString(), anyString());
+        verify(slack).postNew(eq("CTEST"), anyString(), anyString());
         svc.submit(null);  // 끝났으니 다시 받는다
         assertThat(queued).hasSize(1);
     }
@@ -209,7 +266,7 @@ class NightlyReportServiceTest {
     @Test
     void disabledFeatureDoesNothing() {
         NightlyReportProperties off = new NightlyReportProperties(false, "CTEST", List.of("BALARM01"), null, null,
-                null, null, null, null, null);
+                null, null, null, null, null, null);
         NightlyReportService svc = service(off, Runnable::run);
 
         svc.scheduled();
@@ -219,16 +276,16 @@ class NightlyReportServiceTest {
 
     @Test
     void missingChannelOrBotTurnsFeatureOff() {
-        assertThat(new NightlyReportProperties(true, "", List.of("B"), null, null, null, null, null, null, null)
+        assertThat(new NightlyReportProperties(true, "", List.of("B"), null, null, null, null, null, null, null, null)
                 .effectivelyEnabled()).isFalse();
-        assertThat(new NightlyReportProperties(true, "C", List.of(), null, null, null, null, null, null, null)
+        assertThat(new NightlyReportProperties(true, "C", List.of(), null, null, null, null, null, null, null, null)
                 .effectivelyEnabled()).isFalse();
     }
 
     @Test
     void propertiesFillDefaults() {
         NightlyReportProperties p = new NightlyReportProperties(null, null, null, null, null, null, null, null, null,
-                null);
+                null, null);
         assertThat(p.enabled()).isTrue();
         assertThat(p.model()).isEqualTo("claude-opus-5-6");
         assertThat(p.lookbackDays()).isEqualTo(7);

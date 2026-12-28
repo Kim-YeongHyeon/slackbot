@@ -7,6 +7,7 @@ import com.jirabot.slack.client.dto.SlackHistoryMessage;
 import com.jirabot.slack.client.dto.SlackRawMessage;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -160,21 +161,24 @@ public class SlackNotifierImpl implements SlackNotifier {
     }
 
     @Override
-    public boolean postBlocks(String channel, String text, String blocksJson) {
+    public Optional<PostedMessage> postNew(String channel, String text, String blocksJson) {
         try {
-            JsonNode node = callApi("/chat.postMessage", Map.of(
-                    "channel", channel, "text", text, "blocks", objectMapper.readTree(blocksJson),
+            Map<String, Object> body = new HashMap<>(Map.of("channel", channel, "text", text,
                     "unfurl_links", false, "unfurl_media", false));
+            if (blocksJson != null) {
+                body.put("blocks", objectMapper.readTree(blocksJson));
+            }
+            JsonNode node = callApi("/chat.postMessage", body);
             if (!node.path("ok").asBoolean(false)) {
                 // STUDY: 블록 형식 오류는 error=invalid_blocks 이고, 어느 블록이 왜 틀렸는지는 response_metadata 에 있다.
-                log.warn("Slack block message rejected channel={} error={} detail={}", channel,
+                log.warn("Slack message rejected channel={} error={} detail={}", channel,
                         node.path("error").asText(), node.path("response_metadata").path("messages"));
-                return false;
+                return Optional.empty();
             }
-            return true;
+            return Optional.of(new PostedMessage(node.path("channel").asText(channel), node.path("ts").asText("")));
         } catch (Exception e) {
-            log.warn("Failed to send Slack block message: {}", e.toString());
-            return false;
+            log.warn("Failed to send Slack message: {}", e.toString());
+            return Optional.empty();
         }
     }
 
